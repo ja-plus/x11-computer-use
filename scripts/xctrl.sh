@@ -1,13 +1,31 @@
 #!/usr/bin/env bash
-# xctrl.sh - X11 input injection & screen capture helper (v1.5.0)
-# Wraps xdotool (pointer/keyboard/window) and ImageMagick (import/identify).
+# xctrl.sh - X11 input injection & screen capture helper (v1.7.1)
+# Wraps xdotool (pointer/keyboard/window) plus one capture backend:
+# ImageMagick (import/identify) or ffmpeg x11grab.
+#
+# Design notes (v1.6.0):
+#   * `shot` also writes <out>.view.jpg (1280px) and records its geometry in
+#     a state file, so vision input is cheap and `click --view` needs no math.
+#   * Capture goes through ffmpeg x11grab when available (one grab, two encode
+#     chains: ~0.40s vs ~1.07s for ImageMagick import + convert). `--crop` and
+#     small regions stay on import because ffmpeg's ~150ms startup dominates.
+#   * v1.7.0: the two backends are interchangeable. Without ImageMagick,
+#     ffmpeg also handles size probing, downscaling and region diffs, so
+#     shot/--verify/waitfor keep working; only drawing (--grid/--mark/
+#     --cursor) still requires ImageMagick.
+#   * Pointer/keyboard/clipboard commands are serialized with flock, so two
+#     agents cannot fight over the cursor.
+#   * Every invocation appends one JSONL line (ts/cmd/args/exit/ms) to a
+#     journal; `log` reads it back. Read-only commands are never blocked.
 #
 # Usage: xctrl.sh <command> [args...]
 #   check                          Verify X11 session and required tools
 #   pos                            Print current pointer position
 #   move <x> <y>                   Move pointer (no click)
-#   click <x> <y> [button] [--verify]
+#   click <x> <y> [button] [--verify] [--view]
 #                                  Move + click (button: 1=left 2=mid 3=right).
+#                                  --view converts coords measured on the last
+#                                  shot's view image before clicking.
 #                                  --verify diffs the screen before/after the
 #                                  click and warns when nothing changed nearby
 #   dclick <x> <y>                 Move + double click
@@ -16,9 +34,9 @@
 #   scroll <x> <y> <clicks>        Move + wheel scroll; positive = down, negative = up
 #   act "<cmd> ; <cmd> ; ..."      Run several xctrl commands in one round-trip.
 #                                  Steps: click/dclick/rclick/move/scroll/type/
-#                                  key/drag/sleep/pos/coord/win/clipboard/
-#                                  shot/waitfor/ui (perception steps let one
-#                                  call do act -> wait -> capture).
+#                                  key/drag/sleep/pos/coord/win/clipboard.
+#                                  `click view <x> <y>` inside a macro takes the
+#                                  last screenshot's view coordinates.
 #                                  Stops at first failure; ';' inside quoted
 #                                  text is not supported.
 #   type [--clipboard|--no-clipboard] [--paste-key <combo>] <text>
@@ -34,9 +52,6 @@
 #                                  elements with names/roles/coords)
 #   ui find <text>                 Find elements whose name contains <text>
 #   ui click <text>                Click the first matching element's center.
-#                                  tree/find/click accept --app <substr>,
-#                                  --win <id|title-substr>, --roles r1,r2 to
-#                                  scope the walk (fewer DBus trips, less output)
 #                                  Requires at-spi2-core (sudo apt install
 #                                  at-spi2-core); degrades with a clear error
 #   win search <name>              List window ids matching name (id | geometry | title)
@@ -46,40 +61,163 @@
 #   shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>]
 #              [--max-width <px>] [--quality <1-100>] [--mark <x,y>]
 #              [--grid [step]] [--dual <path>] [--dual-width <px>]
-#              [--since <prev.png>]
-#                                  Capture screen / window / region; optional
-#                                  downscale. --grid overlays a coordinate grid
-#                                  labeled in screen coords (step in screen px,
-#                                  default 200; auto-coarsens when too dense)
-#                                  --dual additionally writes a downscaled JPEG
-#                                  preview (default width 1280) in one capture
+#              [--cursor] [--no-view]
+#                                  Capture screen / window / region. Writes a
+#                                  1280px preview (<out>.view.jpg) unless
+#                                  --no-view; --cursor stamps the pointer.
+#                                  Works with ImageMagick or ffmpeg; --mark,
+#                                  --grid and --cursor need ImageMagick (they
+#                                  draw). See `check` for what is available.
+#                                  --grid overlays a coordinate grid labeled in
+#                                  screen coords (step in screen px, default
+#                                  200; auto-coarsens when too dense)
+#                                  --dual sets a custom preview path
 #                                  --mark draws a crosshair at screen (x,y)
-#                                  --since crops the output to the changed
-#                                  region vs a previous capture (delta: none
-#                                  when identical); not with mark/grid/dual
 #   coord <x> <y> <scale> [off_x off_y]
 #                                  Convert image coords to screen coords
+#   coord --view <x> <y>           Same, using the last shot's view geometry
+#   state                          Show the last shot's geometry and age
+#   log [-n <count>] | log path    Recent action journal (JSONL)
 #
 # Exit codes: 0 ok, 1 usage/action error, 2 environment error, 4 not found.
-# Env: XCTRL_FAST=1 shrinks post-action pauses (0.15-0.5s -> 0.05s) for
-#      responsive apps; pair with waitfor / click --verify on slow ones.
 
 set -u
 
 cmd="${1:-}"; shift || true
 export DISPLAY="${DISPLAY:-:0}"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ORIG_ARGS="$*"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-# XCTRL_FAST=1 shrinks post-action settles for responsive apps; slow apps
-# should rely on waitfor / click --verify rather than these fixed pauses.
-pause() {
-    if [ -n "${XCTRL_FAST:-}" ]; then sleep 0.05; else sleep "$1"; fi
+# --- run state / journal / single-flight lock ---------------------------
+# Everything runtime-scoped lives in XDG_RUNTIME_DIR (fallback /tmp) and is
+# namespaced by DISPLAY so multi-seat sessions don't collide.
+_disp_tag=$(printf '%s' "${DISPLAY:-:0}" | tr -c 'A-Za-z0-9' '_')
+STATE_DIR="${XCTRL_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}}"
+STATE_FILE="$STATE_DIR/xctrl-state${_disp_tag}.sh"
+JOURNAL="$STATE_DIR/xctrl-journal${_disp_tag}.jsonl"
+LOCK_FILE="$STATE_DIR/xctrl${_disp_tag}.lock"
+START_MS=$(date +%s%3N 2>/dev/null || echo 0)
+
+json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\t\n' '  '; }
+
+journal_append() {
+    [ "${XCTRL_NO_JOURNAL:-0}" = "1" ] && return 0
+    # Steps inside an `act` macro are not logged individually: the macro itself
+    # records one line, and the step list would bury everything else.
+    [ "${XCTRL_IN_ACT:-0}" = "1" ] && return 0
+    # Reading the journal is not an action worth journalling.
+    case "$cmd" in log|state) return 0 ;; esac
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    # keep the file small: trim to the last 400 lines once it passes 500
+    if [ -f "$JOURNAL" ] && [ "$(wc -l <"$JOURNAL" 2>/dev/null || echo 0)" -gt 500 ]; then
+        tail -n 400 "$JOURNAL" >"$JOURNAL.tmp.$$" 2>/dev/null && mv -f "$JOURNAL.tmp.$$" "$JOURNAL"
+    fi
+    printf '{"ts":"%s","display":"%s","cmd":"%s","args":"%s","exit":%d,"ms":%d}\n' \
+        "$(date -Is)" "$DISPLAY" "$cmd" "$(json_esc "$ORIG_ARGS")" "$1" "$2" \
+        >>"$JOURNAL" 2>/dev/null || true
+}
+
+on_exit() {
+    rc=$?
+    dur=$(( $(date +%s%3N 2>/dev/null || echo 0) - START_MS ))
+    journal_append "$rc" "$dur"
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 4 ]; then
+        : # keep stderr clean; `log` has the record
+    fi
+    return "$rc"
+}
+trap on_exit EXIT
+
+# Load the coordinates/geometry of the most recent `shot`.
+state_load() {
+    if [ -f "$STATE_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$STATE_FILE"
+    fi
+    XCTRL_OUT="${XCTRL_OUT:-}"; XCTRL_SCALE="${XCTRL_SCALE:-1.000}"
+    XCTRL_OFF_X="${XCTRL_OFF_X:-0}"; XCTRL_OFF_Y="${XCTRL_OFF_Y:-0}"
+    XCTRL_VIEW="${XCTRL_VIEW:-}"; XCTRL_VIEW_SCALE="${XCTRL_VIEW_SCALE:-}"
+    [ -n "$XCTRL_VIEW_SCALE" ] || XCTRL_VIEW_SCALE="$XCTRL_SCALE"
+    return 0
+}
+
+state_write() {
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    {
+        printf "XCTRL_OUT='%s'\n"        "$1"
+        printf "XCTRL_SCALE='%s'\n"      "$2"
+        printf "XCTRL_OFF_X='%s'\n"      "$3"
+        printf "XCTRL_OFF_Y='%s'\n"      "$4"
+        printf "XCTRL_VIEW='%s'\n"       "$5"
+        printf "XCTRL_VIEW_SCALE='%s'\n" "$6"
+        printf "XCTRL_TS='%s'\n"         "$(date +%s)"
+    } >"$STATE_FILE.tmp.$$" 2>/dev/null && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE"
+    return 0
+}
+
+# --- "you are missing X, here is the command" --------------------------
+# A freshly installed skill is used before anyone reads the docs, so a bare
+# "xdotool not found in PATH" is not good enough: quote the exact command for
+# the package manager on this box. Installing is still left to the user —
+# it needs sudo, and an agent must not escalate on its own.
+detect_pm() {
+    for _pm in apt-get dnf pacman zypper apk; do
+        if command -v "$_pm" >/dev/null 2>&1; then
+            echo "$_pm"
+            return
+        fi
+    done
+    echo ""
+}
+
+# logical name -> package name (differs on Arch/openSUSE for ImageMagick)
+pkg_for() {
+    case "$1:$2" in
+        pacman:imagemagick)   echo imagemagick ;;
+        zypper:imagemagick)   echo ImageMagick ;;
+        *:imagemagick)        echo imagemagick ;;
+        pacman:atspi)         echo at-spi2-core ;;
+        zypper:atspi)         echo at-spi2-core ;;
+        *:atspi)              echo at-spi2-core ;;
+        *:pygobject)          echo python3-gi ;;
+        *)                    echo "$2" ;;
+    esac
+}
+
+# install_hint <logical-tool>... -> "  fix: sudo apt install a b"
+install_hint() {
+    local pm pkgs="" t
+    pm=$(detect_pm)
+    if [ -z "$pm" ]; then
+        printf '  fix: install %s with your package manager\n' "$*"
+        return
+    fi
+    for t in "$@"; do
+        pkgs="$pkgs $(pkg_for "$pm" "$t")"
+    done
+    case "$pm" in
+        apt-get) echo "  fix: sudo apt install$pkgs" ;;
+        dnf)     echo "  fix: sudo dnf install$pkgs" ;;
+        pacman)  echo "  fix: sudo pacman -S$pkgs" ;;
+        zypper)  echo "  fix: sudo zypper install$pkgs" ;;
+        apk)     echo "  fix: sudo apk add$pkgs" ;;
+    esac
 }
 
 need_tool() {
-    command -v "$1" >/dev/null 2>&1 || { echo "ERROR: '$1' not found in PATH" >&2; exit 2; }
+    command -v "$1" >/dev/null 2>&1 && return 0
+    {
+        echo "ERROR: '$1' not found in PATH (exit 2)"
+        case "$1" in
+            /usr/bin/python3) install_hint pygobject atspi ;;
+            *)                install_hint "$1" ;;
+        esac
+        echo "  then: $SELF check"
+    } >&2
+    exit 2
 }
 
 # ImageMagick 6 ships import/identify/convert; ImageMagick 7 ships `magick`.
@@ -137,16 +275,172 @@ screen_geometry() {
 }
 
 resolve_win_id() {
-    # accept numeric id directly, otherwise search by title (first match)
+    # Numeric id passes through. By title, pick the LARGEST match: Electron,
+    # Qt and GTK apps commonly expose hidden 10x10 helper windows carrying the
+    # same title, and `head -n 1` tends to return exactly those.
     case "$1" in
-        ''|*[!0-9]*) xdotool search --name "$1" 2>/dev/null | head -n 1 ;;
+        ''|*[!0-9]*)
+            best=""; bestarea=0
+            for id in $(xdotool search --name "$1" 2>/dev/null); do
+                wgeo=$(xdotool getwindowgeometry --shell "$id" 2>/dev/null) || continue
+                gw=$(printf '%s\n' "$wgeo" | awk -F= '/^WIDTH=/{print $2}')
+                gh=$(printf '%s\n' "$wgeo" | awk -F= '/^HEIGHT=/{print $2}')
+                is_uint "${gw:-}" && is_uint "${gh:-}" || continue
+                area=$(( gw * gh ))
+                if [ "$area" -gt "$bestarea" ]; then best="$id"; bestarea=$area; fi
+            done
+            [ -n "$best" ] && echo "$best"
+            ;;
         *) echo "$1" ;;
     esac
 }
 
+# --- ImageMagick-free fallbacks ----------------------------------------
+# Everything that pixels need (read size, downscale, region diff) has an
+# ffmpeg equivalent, so a box without ImageMagick still gets shot/verify/
+# waitfor. Only the annotation features (--grid/--mark/--cursor) genuinely
+# need ImageMagick, since they draw.
+HAS_FFMPEG=0
+command -v ffmpeg >/dev/null 2>&1 && HAS_FFMPEG=1
+
+# ffmpeg present at all? Callers that also honour XCTRL_NO_FFMPEG (the
+# performance opt-out) check it separately — that switch is about speed, and
+# without ImageMagick there is nothing to fall back to.
+ff_usable() { [ "$HAS_FFMPEG" -eq 1 ]; }
+
+ff_img_size() {
+    # $1: image path -> "WxH" (empty when unreadable)
+    if command -v ffprobe >/dev/null 2>&1; then
+        ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+            -of csv=p=0:s=x "$1" 2>/dev/null | head -n 1
+    else
+        # ffprobe can be packaged separately; parse the banner instead
+        ffmpeg -hide_banner -nostdin -i "$1" 2>&1 \
+            | awk 'match($0, /[0-9]+x[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }'
+    fi
+}
+
 img_size() {
     # $1: image path -> "WxH" (empty when unreadable)
-    im_identify -format '%wx%h' "$1" 2>/dev/null
+    if [ -n "$IM_MODE" ]; then
+        # -ping only parses the header: 8ms vs ~90ms for a full 4K PNG decode.
+        im_identify -ping -format '%wx%h' "$1" 2>/dev/null
+        return
+    fi
+    ff_img_size "$1"
+}
+
+# Downscale keeping aspect ratio: `scale='min(max,iw)':-2` is the ffmpeg
+# spelling of ImageMagick's `-resize Wx>` (never upscale, even height).
+# `-f image2` is mandatory: callers write to `<name>.tmp.<pid>`, which has no
+# extension for ffmpeg to infer the container from (ImageMagick never cared).
+ff_resize() {
+    local fin="$1" fout="$2" fmax="$3" fj="$4" fq="$5" fqs
+    is_uint "$fmax" && [ "$fmax" -gt 0 ] || return 1
+    if [ "$fj" -eq 1 ]; then
+        fqs=$(( 31 - fq * 30 / 100 ))
+        [ "$fqs" -lt 2 ] && fqs=2
+        [ "$fqs" -gt 31 ] && fqs=31
+        timeout 20 ffmpeg -loglevel error -nostdin -y -i "$fin" \
+            -vf "scale='min(${fmax},iw)':-2:flags=lanczos" -frames:v 1 \
+            -c:v mjpeg -q:v "$fqs" -f image2 "$fout" 2>/dev/null
+    else
+        timeout 20 ffmpeg -loglevel error -nostdin -y -i "$fin" \
+            -vf "scale='min(${fmax},iw)':-2:flags=lanczos" -frames:v 1 \
+            -c:v png -f image2 "$fout" 2>/dev/null
+    fi
+}
+
+# Region differs? Used by --verify and `waitfor change` when ImageMagick's
+# `compare -metric AE` is unavailable. Byte comparison gives the same
+# changed/unchanged answer, just without the pixel count.
+ff_differs() {
+    local a="$1" b="$2"
+    if command -v cmp >/dev/null 2>&1; then
+        ! cmp -s "$a" "$b"
+    else
+        [ "$(ff_img_size "$a")" = "$(ff_img_size "$b")" ] || return 0
+        [ "$(cksum <"$a")" != "$(cksum <"$b")" ]
+    fi
+}
+
+# Grab one screen rectangle into $1 — the capture half of --verify and
+# `waitfor change`. Same rectangle either way, so the diff stays honest.
+grab_region() {
+    local gout="$1" gw="$2" gh="$3" gx="$4" gy="$5"
+    if [ -n "$IM_MODE" ]; then
+        im_import -window root -crop "${gw}x${gh}+${gx}+${gy}" "$gout"
+    else
+        timeout 20 ffmpeg -loglevel error -nostdin -y -f x11grab \
+            -video_size "${gw}x${gh}" -draw_mouse 0 -i "${DISPLAY}+${gx},${gy}" \
+            -frames:v 1 "$gout" 2>/dev/null
+    fi
+}
+
+# Fast path: one x11grab frame feeding two encode chains (native + view
+# preview). Fullscreen or a rectangle; for small regions `import` is faster
+# because ffmpeg has a fixed ~150ms startup cost, so `--crop` keeps using it.
+# `-draw_mouse 0` keeps the output identical to `import` (no pointer drawn).
+# Optional args 6-9 select a rectangle: <x> <y> <w> <h> (window capture).
+# Optional arg 10 caps the main image width (--max-width), so the downscale
+# happens inside the same grab instead of a second ImageMagick pass.
+ffmpeg_capture() {
+    local fout="$1" fjpeg="$2" fview="$3" fvw="$4" fq="$5"
+    local cx="${6:-}" cy="${7:-}" cw="${8:-}" ch="${9:-}" fmax="${10:-0}"
+    local fgeo fw fh fqs fmain fvc fin fmap fmfilter
+    if [ -n "$cw" ] && [ -n "$ch" ]; then
+        fw="$cw"; fh="$ch"; fin="${DISPLAY}+${cx},${cy}"
+    else
+        fgeo=$(screen_geometry)
+        fw=${fgeo%x*}; fh=${fgeo#*x}
+        fin="${DISPLAY}"
+    fi
+    [ -n "$fw" ] && [ -n "$fh" ] || return 1
+    # map ImageMagick 1-100 quality onto ffmpeg's 31..2 qscale
+    fqs=$(( 31 - fq * 30 / 100 ))
+    [ "$fqs" -lt 2 ] && fqs=2
+    [ "$fqs" -gt 31 ] && fqs=31
+    if [ "$fjpeg" -eq 1 ]; then
+        fmain=(-c:v mjpeg -q:v "$fqs")
+    else
+        fmain=(-c:v png -compression_level 3)
+    fi
+    # Main-image cap: when --max-width is set, scale inside the grab instead of
+    # running a second ImageMagick convert afterwards (that pass costs ~0.7s of
+    # CPU on a 4K frame here, more than the capture itself).
+    fmap="[m]"
+    fmfilter=""
+    if is_uint "${fmax:-}" && [ "${fmax:-0}" -gt 0 ] 2>/dev/null; then
+        fmfilter=";[m]scale='min(${fmax},iw)':-2:flags=bilinear[ms]"
+        fmap="[ms]"
+    fi
+    if [ -n "$fview" ]; then
+        case "$fview" in
+            *.png|*.PNG) fvc=(-c:v png -compression_level 3) ;;
+            *)           fvc=(-c:v mjpeg -q:v "$fqs") ;;
+        esac
+        # Every output needs its own -frames:v 1 + -update 1: the image2 muxer
+        # otherwise keeps grabbing frames and the command never returns.
+        # `min()` so a window smaller than the preview width is never upscaled
+        # (upscaling adds tokens, not detail). Matches ff_resize.
+        timeout 20 ffmpeg -loglevel error -nostdin -f x11grab -video_size "${fw}x${fh}" \
+            -draw_mouse 0 -i "$fin" \
+            -filter_complex "[0:v]split=2[m][v];[v]scale='min(${fvw},iw)':-2:flags=bilinear[vs]${fmfilter}" \
+            -map "$fmap" -frames:v 1 "${fmain[@]}" -update 1 -y "$fout" \
+            -map "[vs]" -frames:v 1 "${fvc[@]}" -update 1 -y "$fview" 2>/dev/null || return 1
+        [ -s "$fview" ] || return 1
+    elif [ -n "$fmfilter" ]; then
+        timeout 20 ffmpeg -loglevel error -nostdin -f x11grab -video_size "${fw}x${fh}" \
+            -draw_mouse 0 -i "$fin" -frames:v 1 \
+            -vf "scale='min(${fmax},iw)':-2:flags=bilinear" \
+            "${fmain[@]}" -update 1 -y "$fout" 2>/dev/null || return 1
+    else
+        timeout 20 ffmpeg -loglevel error -nostdin -f x11grab -video_size "${fw}x${fh}" \
+            -draw_mouse 0 -i "$fin" -frames:v 1 \
+            "${fmain[@]}" -update 1 -y "$fout" 2>/dev/null || return 1
+    fi
+    [ -s "$fout" ] || return 1
+    return 0
 }
 
 is_uint() {
@@ -184,12 +478,12 @@ paste_text() {
         printf '%s' "$ptext" | xsel --clipboard --input >/dev/null 2>&1 || { rm -f "$oldfile"; die "cannot write clipboard"; }
     fi
 
-    pause 0.15
+    sleep 0.15
     if ! xdotool key --clearmodifiers -- "$pastekey"; then
         rm -f "$oldfile"
         die "paste key '$pastekey' failed (try --paste-key ctrl+shift+v for terminals)"
     fi
-    pause 0.3
+    sleep 0.3
 
     if [ "$had" -eq 1 ]; then
         if [ "$clipper" = "xclip" ]; then
@@ -214,9 +508,11 @@ Usage: xctrl.sh <command> [args...]
   check                          Verify X11 session and required tools
   pos                            Print current pointer position
   move <x> <y>                   Move pointer (no click)
-  click <x> <y> [button] [--verify]
+  click <x> <y> [button] [--verify] [--view]
                                  Move + click; --verify diffs screen around the
-                                 click point before/after and warns on no change
+                                 click point before/after and warns on no change;
+                                 --view treats (x,y) as coords on the last shot's
+                                 view image and converts them to screen coords
   dclick <x> <y>                 Move + double click
   rclick <x> <y>                 Move + right click
   drag <x1> <y1> <x2> <y2>       Press at (x1,y1), move, release at (x2,y2)
@@ -231,9 +527,7 @@ Usage: xctrl.sh <command> [args...]
                                  Block until pixels change near (x,y)
   ui tree|find <text>|click <text>
                                  AT-SPI semantic tree / find / click (needs
-                                 at-spi2-core; graceful error if missing).
-                                 --app/--win/--roles scope the walk to one
-                                 app/window/role set (--win takes id or title)
+                                 at-spi2-core; graceful error if missing)
   win search <name>              List windows matching name (id | geometry | title)
   win list                       List all visible windows (topmost first)
   win activate <id|name>         Activate (focus+raise) a window by id or title
@@ -241,21 +535,27 @@ Usage: xctrl.sh <command> [args...]
   shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>]
              [--max-width <px>] [--quality <1-100>] [--mark <x,y>]
              [--grid [step]] [--dual <path>] [--dual-width <px>]
-             [--since <prev.png>]
-                                 Capture screen / window / region; optional downscale.
+             [--cursor] [--no-view]
+                                 Capture screen / window / region. A downscaled
+                                 preview (<out>.view.jpg, 1280px) is written by
+                                 default -- read that one, click --view on it,
+                                 and skip the coordinate arithmetic.
+                                 --cursor stamps the pointer position (import
+                                 does not draw the cursor itself).
+                                 --no-view skips the preview.
                                  --grid overlays a coordinate grid labeled in screen
                                  coords (default step 200, auto-coarsens when dense).
-                                 --dual also writes a downscaled JPEG preview
-                                 --mark draws a crosshair at screen (x,y) for verification
-                                 --since keeps only the region changed vs prev.png
-                                 (prints "delta: none" when identical)
   act "<cmd> ; <cmd> ; ..."      Run several xctrl commands in one round-trip
                                  (steps: click/dclick/rclick/move/scroll/type/key/
-                                 drag/sleep/pos/coord/win/clipboard/shot/waitfor/ui;
-                                 stops at first failure; no ';' inside quoted text)
+                                 drag/sleep/pos/coord/win/clipboard; stops at
+                                 first failure; no ';' inside quoted text)
+                                 `click view <x> <y>` uses the last shot's
+                                 view coordinates instead of screen coordinates
   coord <x> <y> <scale> [off_x off_y]
                                  Convert image coords to screen coords
-Env: XCTRL_FAST=1                Shrink post-action pauses to 0.05s
+  coord --view <x> <y>           Same, using the last shot's view-scale/offset
+  state                          Show the last shot's geometry and its age
+  log [-n <count>] | log path    Recent action journal (JSONL, with exit codes)
 EOF
 }
 
@@ -266,6 +566,20 @@ case "$cmd" in
         exit 0
         ;;
 esac
+
+# --- single-flight lock -------------------------------------------------
+# Only pointer/keyboard/clipboard commands take the lock; read-only commands
+# (shot/pos/coord/ui tree/log/check) stay lock-free so a screenshot never
+# blocks behind a running macro.
+if [ "${XCTRL_LOCKED:-0}" != "1" ] && [ "${XCTRL_NO_LOCK:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
+    case "$cmd" in
+        move|click|dclick|rclick|drag|scroll|type|key|act)
+            mkdir -p "$STATE_DIR" 2>/dev/null || true
+            export XCTRL_LOCKED=1
+            exec flock -w "${XCTRL_LOCK_WAIT:-60}" "$LOCK_FILE" "$SELF" "$cmd" "$@"
+            ;;
+    esac
+fi
 
 warn_wayland
 
@@ -281,21 +595,35 @@ case "$cmd" in
         fi
         if [ -n "$IM_MODE" ]; then
             echo "imagemagick: $IM_MODE"
+        elif [ "$HAS_FFMPEG" -eq 1 ] && [ "${XCTRL_NO_FFMPEG:-0}" != "1" ]; then
+            echo "imagemagick: MISSING (ffmpeg fallback active: shot/verify/waitfor work; --grid/--mark/--cursor do not)"
         else
-            echo "tool MISSING: ImageMagick (import/identify, or magick)"
+            echo "tool MISSING: ImageMagick (import/identify, or magick) and no usable ffmpeg fallback"
             missing=1
+        fi
+        if [ "$HAS_FFMPEG" -eq 1 ]; then
+            if [ "${XCTRL_NO_FFMPEG:-0}" = "1" ]; then
+                echo "tool opt: ffmpeg ($(command -v ffmpeg)) — disabled by XCTRL_NO_FFMPEG=1"
+            else
+                echo "tool opt: ffmpeg ($(command -v ffmpeg))"
+            fi
         fi
         for t in xclip xsel; do
             if command -v "$t" >/dev/null 2>&1; then
                 echo "tool opt: $t ($(command -v "$t"))"
             fi
         done
-        geom=$(screen_geometry)
-        if [ -n "$geom" ]; then
-            echo "screen: $geom  ($DISPLAY reachable)"
-        else
-            echo "ERROR: cannot talk to X display '${DISPLAY}' (is it X11? is DISPLAY correct?)"
-            missing=1
+        # Geometry probing goes through xdotool; without it the X server is
+        # not necessarily broken, so don't blame DISPLAY and send the user
+        # chasing the wrong problem.
+        if command -v xdotool >/dev/null 2>&1; then
+            geom=$(screen_geometry)
+            if [ -n "$geom" ]; then
+                echo "screen: $geom  ($DISPLAY reachable)"
+            else
+                echo "ERROR: cannot talk to X display '${DISPLAY}' (is it X11? is DISPLAY correct?)"
+                missing=1
+            fi
         fi
         # semantic features (ui tree/find/click) need the AT-SPI bus
         a11y="unknown"
@@ -319,7 +647,22 @@ except Exception:
             *)
                 echo "accessibility: unknown (/usr/bin/python3 with gi bindings not found; ui commands may not work)" ;;
         esac
-        [ "$missing" -eq 0 ] || exit 2
+        if [ "$missing" -ne 0 ]; then
+            {
+                echo ""
+                if ! command -v xdotool >/dev/null 2>&1; then
+                    echo "xdotool is required for every pointer/keyboard command:"
+                    install_hint xdotool
+                fi
+                if [ -z "$IM_MODE" ] && [ "$HAS_FFMPEG" -eq 0 ]; then
+                    echo "a capture backend is required — install either one:"
+                    install_hint imagemagick ffmpeg
+                    echo "  note: imagemagick = full features; ffmpeg alone = no --grid/--mark/--cursor"
+                fi
+                echo "  after installing, re-run: $SELF check"
+            } >&2
+            exit 2
+        fi
         ;;
 
     pos)
@@ -334,16 +677,38 @@ except Exception:
         ;;
 
     click)
-        pargs=(); verify=0
+        pargs=(); verify=0; fromview=0; dryrun=0
         while [ $# -gt 0 ]; do
             case "$1" in
                 --verify) verify=1; shift ;;
+                --view|--last) fromview=1; shift ;;
+                --dry-run) dryrun=1; shift ;;
                 *) pargs+=("$1"); shift ;;
             esac
         done
-        [ ${#pargs[@]} -ge 2 ] || die "usage: click <x> <y> [button] [--verify]"
+        [ ${#pargs[@]} -ge 2 ] || die "usage: click <x> <y> [button] [--verify] [--view] [--dry-run]"
         x="${pargs[0]}"; y="${pargs[1]}"; btn="${pargs[2]:-1}"
         case "$btn" in 1|2|3) ;; *) die "button must be 1, 2 or 3" ;; esac
+        if [ "$fromview" -eq 1 ]; then
+            [ -f "$STATE_FILE" ] || die "--view: no previous shot recorded (run shot first)"
+            state_load
+            _age=$(( $(date +%s) - ${XCTRL_TS:-0} ))
+            if [ -z "$XCTRL_VIEW" ]; then
+                echo "WARN: last shot produced no view image; treating coords as native" >&2
+            elif [ ! -f "$XCTRL_VIEW" ]; then
+                echo "WARN: view image is gone ($XCTRL_VIEW) — coordinates may be stale, re-shoot to be safe" >&2
+            elif [ "$_age" -gt 300 ]; then
+                echo "WARN: last shot is ${_age}s old — re-shoot if the screen changed" >&2
+            fi
+            cvx="$x"; cvy="$y"
+            x=$(awk -v v="$cvx" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_X" 'BEGIN { printf "%d", o + v*s }')
+            y=$(awk -v v="$cvy" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_Y" 'BEGIN { printf "%d", o + v*s }')
+            echo "view ($cvx,$cvy) @${XCTRL_VIEW_SCALE} -> screen ($x,$y)"
+        fi
+        if [ "$dryrun" -eq 1 ]; then
+            echo "dry-run: would click ($x,$y) button $btn — nothing moved, nothing clicked"
+            exit 0
+        fi
         require_x11
         if [ "$verify" -eq 1 ]; then
             # Only capture a small region around the click point: full-screen
@@ -358,33 +723,42 @@ except Exception:
             [ "$rx" -lt 0 ] && rx=0
             [ "$ry" -lt 0 ] && ry=0
             bf=$(mktemp /tmp/xctrl_vfy_b_XXXXXX.png)
-            im_import -window root -crop "${rw}x${rh}+${rx}+${ry}" "$bf" \
+            grab_region "$bf" "$rw" "$rh" "$rx" "$ry" \
                 || { rm -f "$bf"; die "verify: before-capture failed"; }
         fi
         warp "$x" "$y" || die "mousemove failed at ($x,$y)"
         xdotool click --delay 60 "$btn" || die "click failed at ($x,$y)"
         if [ "$verify" -eq 1 ]; then
-            pause 0.5
+            sleep 0.5
             af=$(mktemp /tmp/xctrl_vfy_a_XXXXXX.png)
-            im_import -window root -crop "${rw}x${rh}+${rx}+${ry}" "$af" \
+            grab_region "$af" "$rw" "$rh" "$rx" "$ry" \
                 || { rm -f "$bf" "$af"; die "verify: after-capture failed"; }
-            ae=$(im_compare -metric AE "$bf" "$af" null: 2>&1 || true)
-            rm -f "$bf" "$af"
-            # compare may print scientific notation for large counts (e.g. 2.02e+08)
-            raw="${ae%% *}"
-            if printf '%s' "$raw" | LC_ALL=C grep -qE '^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
-                ae_num=$(awk -v v="$raw" 'BEGIN { printf "%d", v + 0 }')
-                case "$ae_num" in
-                    0)
-                        echo "WARN verify: NO pixel change near ($x,$y) — click may have missed; re-screenshot to confirm" >&2 ;;
-                    *)
-                        echo "verify: ok — $ae_num px changed near ($x,$y)" ;;
-                esac
+            if [ -z "$IM_MODE" ]; then
+                if ff_differs "$bf" "$af"; then
+                    echo "verify: ok — pixels changed near ($x,$y) (byte-level diff; ImageMagick absent)"
+                else
+                    echo "WARN verify: NO pixel change near ($x,$y) — click may have missed; re-screenshot to confirm" >&2
+                fi
+                rm -f "$bf" "$af"
             else
-                echo "verify: inconclusive near ($x,$y) (compare: $ae) — take a screenshot to confirm"
+                ae=$(im_compare -metric AE "$bf" "$af" null: 2>&1 || true)
+                rm -f "$bf" "$af"
+                # compare may print scientific notation for large counts (e.g. 2.02e+08)
+                raw="${ae%% *}"
+                if printf '%s' "$raw" | LC_ALL=C grep -qE '^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
+                    ae_num=$(awk -v v="$raw" 'BEGIN { printf "%d", v + 0 }')
+                    case "$ae_num" in
+                        0)
+                            echo "WARN verify: NO pixel change near ($x,$y) — click may have missed; re-screenshot to confirm" >&2 ;;
+                        *)
+                            echo "verify: ok — $ae_num px changed near ($x,$y)" ;;
+                    esac
+                else
+                    echo "verify: inconclusive near ($x,$y) (compare: $ae) — take a screenshot to confirm"
+                fi
             fi
         else
-            pause 0.3
+            sleep 0.3
         fi
         ;;
 
@@ -393,7 +767,7 @@ except Exception:
         require_x11
         warp "$1" "$2" || die "mousemove failed at ($1,$2)"
         xdotool click --repeat 2 --delay 120 1 || die "double click failed at ($1,$2)"
-        pause 0.3
+        sleep 0.3
         ;;
 
     rclick)
@@ -401,7 +775,7 @@ except Exception:
         require_x11
         warp "$1" "$2" || die "mousemove failed at ($1,$2)"
         xdotool click 3 || die "right click failed at ($1,$2)"
-        pause 0.3
+        sleep 0.3
         ;;
 
     drag)
@@ -411,7 +785,7 @@ except Exception:
         xdotool mousedown 1 || die "mousedown failed at ($1,$2)"
         warp "$3" "$4" || { xdotool mouseup 1; die "mousemove failed at ($3,$4)"; }
         xdotool mouseup 1 || die "mouseup failed at ($3,$4)"
-        pause 0.3
+        sleep 0.3
         ;;
 
     scroll)
@@ -426,11 +800,11 @@ except Exception:
             n=$(( 0 - $3 ))
             xdotool click --repeat "$n" --delay 60 4 || die "scroll up failed at ($1,$2)"
         fi
-        pause 0.2
+        sleep 0.2
         ;;
 
     act)
-        [ $# -ge 1 ] || die 'usage: act "<cmd> [args] ; <cmd> [args] ; ..."  (steps: click/dclick/rclick/move/scroll/type/key/drag/sleep/shot/waitfor/ui; ";" inside quoted text is not supported)'
+        [ $# -ge 1 ] || die 'usage: act "<cmd> [args] ; <cmd> [args] ; ..."  (steps: click/dclick/rclick/move/scroll/type/key/drag/sleep; ";" inside quoted text is not supported)'
         stepno=0
         rest="$1"
         while [ -n "$rest" ]; do
@@ -450,8 +824,30 @@ except Exception:
                 sleep)
                     sleep "${sargv[1]:-1}" || die "act: step $stepno (sleep) failed"
                     ;;
-                click|dclick|rclick|move|scroll|type|key|drag|pos|coord|win|clipboard|shot|waitfor|ui)
-                    "$0" "$scmd" "${sargv[@]:1}" || die "act: step $stepno failed: $step"
+                click|dclick|rclick)
+                    # `click view <x> <y>` takes coordinates measured on the
+                    # last screenshot's view image. Without this the caller has
+                    # to convert by hand before writing the macro -- the single
+                    # most error-prone step in a multi-step action.
+                    if [ "${sargv[1]:-}" = "view" ] || [ "${sargv[1]:-}" = "--view" ]; then
+                        [ -f "$STATE_FILE" ] || die "act: step $stepno uses 'view' but no screenshot was taken yet"
+                        state_load
+                        avx="${sargv[2]:-}"; avy="${sargv[3]:-}"
+                        is_uint "$avx" && is_uint "$avy" \
+                            || die "act: step $stepno: click view <x> <y> needs integer coordinates"
+                        asx=$(awk -v v="$avx" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_X" 'BEGIN { printf "%d", o + v*s }')
+                        asy=$(awk -v v="$avy" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_Y" 'BEGIN { printf "%d", o + v*s }')
+                        echo "act: step $stepno view ($avx,$avy) -> screen ($asx,$asy)"
+                        XCTRL_IN_ACT=1 "$0" "$scmd" "$asx" "$asy" "${sargv[@]:4}" \
+                            || die "act: step $stepno failed: $step (-> $asx,$asy)"
+                    else
+                        XCTRL_IN_ACT=1 "$0" "$scmd" "${sargv[@]:1}" \
+                            || die "act: step $stepno failed: $step"
+                    fi
+                    ;;
+                move|scroll|type|key|drag|pos|coord|win|clipboard)
+                    XCTRL_IN_ACT=1 "$0" "$scmd" "${sargv[@]:1}" \
+                        || die "act: step $stepno failed: $step"
                     ;;
                 *)
                     die "act: unknown step command '$scmd' (step $stepno: $step)"
@@ -503,20 +899,28 @@ except Exception:
                 [ "$rx" -lt 0 ] && rx=0
                 [ "$ry" -lt 0 ] && ry=0
                 base=$(mktemp /tmp/xctrl_wf_b_XXXXXX.png)
-                im_import -window root -crop "${rw}x${rh}+${rx}+${ry}" "$base" \
+                grab_region "$base" "$rw" "$rh" "$rx" "$ry" \
                     || { rm -f "$base"; die "waitfor: baseline capture failed"; }
                 cur=$(mktemp /tmp/xctrl_wf_c_XXXXXX.png)
                 while :; do
-                    im_import -window root -crop "${rw}x${rh}+${rx}+${ry}" "$cur" \
+                    grab_region "$cur" "$rw" "$rh" "$rx" "$ry" \
                         || { rm -f "$base" "$cur"; die "waitfor: capture failed"; }
-                    ae=$(im_compare -metric AE "$base" "$cur" null: 2>&1 || true)
-                    raw="${ae%% *}"
-                    if printf '%s' "$raw" | LC_ALL=C grep -qE '^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
-                        ae_num=$(awk -v v="$raw" 'BEGIN { printf "%d", v + 0 }')
-                        if [ "$ae_num" -gt 0 ]; then
+                    if [ -z "$IM_MODE" ]; then
+                        if ff_differs "$base" "$cur"; then
                             rm -f "$base" "$cur"
-                            echo "changed: $ae_num px near ($x,$y)"
+                            echo "changed: pixels near ($x,$y) (byte-level diff; ImageMagick absent)"
                             exit 0
+                        fi
+                    else
+                        ae=$(im_compare -metric AE "$base" "$cur" null: 2>&1 || true)
+                        raw="${ae%% *}"
+                        if printf '%s' "$raw" | LC_ALL=C grep -qE '^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$'; then
+                            ae_num=$(awk -v v="$raw" 'BEGIN { printf "%d", v + 0 }')
+                            if [ "$ae_num" -gt 0 ]; then
+                                rm -f "$base" "$cur"
+                                echo "changed: $ae_num px near ($x,$y)"
+                                exit 0
+                            fi
                         fi
                     fi
                     [ "$(date +%s)" -lt "$deadline" ] || { rm -f "$base" "$cur"; echo "ERROR: timeout after ${wtimeout}s waiting for change near ($x,$y)" >&2; exit 1; }
@@ -563,7 +967,7 @@ except Exception:
         [ $# -ge 1 ] || die "usage: key <combo>  e.g. ctrl+c / Return / alt+F4"
         require_x11
         xdotool key --delay 60 -- "$1" || die "key '$1' failed (use X keysym names: Return, Escape, Tab, super ...)"
-        pause 0.2
+        sleep 0.2
         ;;
 
     clipboard)
@@ -603,35 +1007,18 @@ except Exception:
         uidump="$SKILL_DIR/scripts/uidump.py"
         [ -f "$uidump" ] || die "uidump.py not found next to xctrl.sh"
         need_tool /usr/bin/python3
-        # --win accepts an X11 id; AT-SPI only knows titles, so translate first
-        uargs=()
-        while [ $# -gt 0 ]; do
-            case "$1" in
-                --win)
-                    [ $# -ge 2 ] || die "--win needs a value"
-                    wv="$2"
-                    case "$wv" in
-                        ''|*[!0-9]*) : ;;
-                        *) need_tool xdotool
-                           wv=$(xdotool getwindowname "$wv" 2>/dev/null || true)
-                           [ -n "$wv" ] || die "ui: window id '$2' has no title" ;;
-                    esac
-                    uargs+=(--win "$wv"); shift 2 ;;
-                *) uargs+=("$1"); shift ;;
-            esac
-        done
         case "$sub" in
             tree)
-                exec /usr/bin/python3 "$uidump" tree "${uargs[@]}"
+                exec /usr/bin/python3 "$uidump" tree "$@"
                 ;;
             find)
-                [ ${#uargs[@]} -ge 1 ] || die "usage: ui find <name-substring> [--app s] [--win s] [--roles r1,r2]"
-                exec /usr/bin/python3 "$uidump" find "${uargs[@]}"
+                [ $# -ge 1 ] || die "usage: ui find <name-substring>"
+                exec /usr/bin/python3 "$uidump" find "$1"
                 ;;
             click)
-                [ ${#uargs[@]} -ge 1 ] || die "usage: ui click <name-substring> [--app s] [--win s]"
+                [ $# -ge 1 ] || die "usage: ui click <name-substring>"
                 require_x11
-                found=$(/usr/bin/python3 "$uidump" find "${uargs[@]}" 2>&1) || true
+                found=$(/usr/bin/python3 "$uidump" find "$1" 2>&1) || true
                 first=$(printf '%s\n' "$found" | grep -m1 'center=(-\{0,1\}[0-9]') || true
                 if [ -n "$first" ]; then
                     cx=$(printf '%s' "$first" | sed -n 's/.*center=(\(-\{0,1\}[0-9]*\),\(-\{0,1\}[0-9]*\)).*/\1/p')
@@ -640,10 +1027,7 @@ except Exception:
                     echo "ui click: '$1' -> ($cx,$cy) $first"
                     warp "$cx" "$cy" || die "mousemove failed at ($cx,$cy)"
                     xdotool click --delay 60 1 || die "click failed at ($cx,$cy)"
-                    pause 0.3
-                elif printf '%s\n' "$found" | grep -q 'no AT-SPI frame title'; then
-                    fmsg=$(printf '%s\n' "$found" | grep -m1 'ERROR:')
-                    die "ui click: ${fmsg#ERROR: }"
+                    sleep 0.3
                 elif printf '%s\n' "$found" | grep -q 'center=none'; then
                     names=$(printf '%s\n' "$found" | head -3 | tr '\n' ' ' | cut -c1-200)
                     die "ui click: matched '$1' but the app reports no trustworthy geometry (Qt/DDE limitation). Locate visually instead: shot --grid + click by coordinate. Matches: $names"
@@ -700,21 +1084,23 @@ except Exception:
         ;;
 
     shot)
-        [ $# -ge 1 ] || die "usage: shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>] [--max-width <px>] [--quality <1-100>] [--mark <x,y>] [--grid [step]] [--since <prev.png>]"
+        [ $# -ge 1 ] || die "usage: shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>] [--max-width <px>] [--quality <1-100>] [--mark <x,y>] [--grid [step]]"
         out="$1"; shift
-        win_id=""; crop=""; delay=0; maxw=0; quality=85; mark=""; grid=0; dual=""; dualw=1280; since=""
+        win_id=""; crop=""; delay=0; maxw=0; quality=85; mark=""; grid=0
+        dual=""; dualw=1280; cursor=0; noview=0
         while [ $# -gt 0 ]; do
             case "$1" in
                 --win)       [ $# -ge 2 ] || die "--win needs a value";        win_id="$2";  shift 2 ;;
                 --crop)      [ $# -ge 2 ] || die "--crop needs a value";       crop="$2";    shift 2 ;;
                 --delay)     [ $# -ge 2 ] || die "--delay needs a value";      delay="$2";   shift 2 ;;
-                --since)     [ $# -ge 2 ] || die "--since needs a value";      since="$2";   shift 2 ;;
                 --max-width) [ $# -ge 2 ] || die "--max-width needs a value";  maxw="$2";    shift 2 ;;
                 --quality)   [ $# -ge 2 ] || die "--quality needs a value";    quality="$2"; shift 2 ;;
                 --mark)      [ $# -ge 2 ] || die "--mark needs a value";       mark="$2";    shift 2 ;;
                 --dual)      [ $# -ge 2 ] || die "--dual needs a value";       dual="$2";    shift 2 ;;
                 --dual-width)
                              [ $# -ge 2 ] || die "--dual-width needs a value"; dualw="$2";   shift 2 ;;
+                --cursor)    cursor=1; shift ;;
+                --no-view)   noview=1; shift ;;
                 --grid)
                     grid=200
                     shift
@@ -729,6 +1115,19 @@ except Exception:
         is_uint "$maxw" || die "--max-width must be an integer"
         is_uint "$quality" || die "--quality must be an integer (1-100)"
         [ "$quality" -ge 1 ] && [ "$quality" -le 100 ] || die "--quality must be 1-100"
+        # `import` never draws the pointer; --cursor stamps it from xdotool.
+        if [ "$cursor" -eq 1 ]; then
+            if [ -n "$win_id" ]; then
+                echo "WARN: --cursor ignored with --win (window capture is pointer-relative)" >&2
+            else
+                eval "$(xdotool getmouselocation --shell 2>/dev/null)" || true
+                if is_uint "${X:-}" && is_uint "${Y:-}"; then
+                    mark="$X,$Y"
+                else
+                    echo "WARN: --cursor could not read pointer position" >&2
+                fi
+            fi
+        fi
         if [ -n "$mark" ]; then
             [[ "$mark" =~ ^-?[0-9]+,-?[0-9]+$ ]] || die "--mark must be <screen_x>,<screen_y>"
             [ -z "$win_id" ] || die "--mark is not supported with --win (use full-screen or --crop)"
@@ -736,54 +1135,179 @@ except Exception:
                 [[ "$crop" =~ ^[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+$ ]] || die "--mark with --crop needs an explicit +X+Y offset"
             fi
         fi
-        if [ -n "$since" ]; then
-            [ -z "$mark" ] || die "--since is not supported with --mark"
-            [ "$grid" -eq 0 ] || die "--since is not supported with --grid"
-            [ -z "$dual" ] || die "--since is not supported with --dual"
+        # Overlays are drawn with ImageMagick. Fail here rather than after a
+        # (possibly slow) 4K capture we cannot annotate.
+        if [ "$grid" -gt 0 ] || [ -n "$mark" ]; then
+            [ -n "$IM_MODE" ] || die "--grid/--mark/--cursor draw overlays and need ImageMagick (import/identify, or magick); the rest of shot works without it"
         fi
 
         [ "$delay" -gt 0 ] && sleep "$delay"
         mkdir -p "$(dirname "$out")"
-        [ -n "$IM_MODE" ] || die "ImageMagick not found (need import/identify or magick)"
+        if [ -z "$IM_MODE" ]; then
+            if [ "$HAS_FFMPEG" -eq 0 ]; then
+                {
+                    echo "ERROR: no capture backend (exit 2)"
+                    install_hint imagemagick ffmpeg
+                    echo "  then: $SELF check"
+                } >&2
+                exit 2
+            fi
+            [ "${XCTRL_NO_FFMPEG:-0}" != "1" ] \
+                || die "ImageMagick is missing and XCTRL_NO_FFMPEG=1 disables the ffmpeg fallback; unset it or install imagemagick"
+        fi
         is_jpeg=0
         case "$out" in *.jpg|*.jpeg|*.JPG|*.JPEG) is_jpeg=1 ;; esac
+        # Accepts the ImageMagick shape used below and mirrors it with ffmpeg
+        # when `import` is unavailable: `-window root [-crop WxH+X+Y]` and
+        # `-window <id>`.
         capture() {
-            if [ "$is_jpeg" -eq 1 ]; then
-                im_import "$@" -quality "$quality" "$out"
-            else
-                im_import "$@" "$out"
+            if [ -n "$IM_MODE" ]; then
+                if [ "$is_jpeg" -eq 1 ]; then
+                    im_import "$@" -quality "$quality" "$out"
+                else
+                    im_import "$@" "$out"
+                fi
+                return
             fi
+            case "${2:-}" in
+                root)
+                    if [ "${3:-}" = "-crop" ] && [ -n "${4:-}" ]; then
+                        if [[ "$4" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)$ ]]; then
+                            ffmpeg_capture "$out" "$is_jpeg" "$dual" "$dualw" "$quality" \
+                                "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}" \
+                                "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$maxw"
+                        else
+                            echo "ERROR: crop geometry must be WxH+X+Y (got '$4')" >&2
+                            return 1
+                        fi
+                    else
+                        ffmpeg_capture "$out" "$is_jpeg" "$dual" "$dualw" "$quality" "" "" "" "" "$maxw"
+                    fi
+                    ;;
+                ''|*[!0-9]*)
+                    echo "ERROR: ffmpeg capture only supports root, root+crop or a numeric window id" >&2
+                    return 1
+                    ;;
+                *)
+                    # x11grab addresses a single window directly
+                    if [ "$is_jpeg" -eq 1 ]; then
+                        timeout 20 ffmpeg -loglevel error -nostdin -y -f x11grab \
+                            -window_id "$2" -draw_mouse 0 -i "$DISPLAY" -frames:v 1 \
+                            -c:v mjpeg -q:v "$(( 31 - quality * 30 / 100 ))" "$out" 2>/dev/null
+                    else
+                        timeout 20 ffmpeg -loglevel error -nostdin -y -f x11grab \
+                            -window_id "$2" -draw_mouse 0 -i "$DISPLAY" -frames:v 1 \
+                            "$out" 2>/dev/null
+                    fi
+                    ;;
+            esac
         }
 
-        if [ -n "$win_id" ]; then
-            wid=$(resolve_win_id "$win_id")
-            [ -n "$wid" ] || { echo "ERROR: no window matched '$win_id'" >&2; exit 4; }
-            capture -window "$wid" || die "window capture failed (4K screens: use --crop instead)"
-        elif [ -n "$crop" ]; then
-            # root capture + crop: reliable on 4K/multi-monitor where
-            # per-window capture may fail
-            capture -window root -crop "$crop" || die "cropped capture failed"
-        else
-            capture -window root || die "screen capture failed"
+        capture_ok=0; view_first=0
+        # Resolve the default view path before capturing: the ffmpeg fast path
+        # emits the native frame and the preview from a single grab. A region
+        # no wider than the view is already cheap to read, so it becomes its
+        # own "view" instead of paying for a duplicate file.
+        if [ -z "$dual" ] && [ "$noview" -eq 0 ]; then
+            dual_view_skip=0
+            if [ -n "$crop" ] && [ -z "$win_id" ]; then
+                cw=${crop%%x*}
+                if is_uint "${cw:-}" && [ "$cw" -le "$dualw" ]; then dual_view_skip=1; fi
+            fi
+            if [ "$dual_view_skip" -eq 1 ]; then
+                dual="$out"; view_first=1
+            else
+                case "$out" in
+                    *.*) dual="${out%.*}.view.jpg" ;;
+                    *)   dual="${out}.view.jpg" ;;
+                esac
+            fi
+        fi
+        if [ -z "$win_id" ] && [ -z "$crop" ] \
+                && [ "${XCTRL_NO_FFMPEG:-0}" != "1" ] && ff_usable; then
+            if ffmpeg_capture "$out" "$is_jpeg" "$dual" "$dualw" "$quality" "" "" "" "" "$maxw"; then
+                capture_ok=1
+                [ -z "$dual" ] || view_first=1
+            else
+                if [ -n "$IM_MODE" ]; then
+                    echo "WARN: ffmpeg grab failed, falling back to ImageMagick import" >&2
+                else
+                    echo "WARN: ffmpeg grab failed; retrying once before giving up" >&2
+                fi
+                rm -f "$out" 2>/dev/null || true
+                [ -z "$dual" ] || rm -f "$dual" 2>/dev/null || true
+            fi
+        fi
+
+        if [ "$capture_ok" -eq 0 ]; then
+            if [ -n "$win_id" ]; then
+                wid=$(resolve_win_id "$win_id")
+                [ -n "$wid" ] || { echo "ERROR: no window matched '$win_id'" >&2; exit 4; }
+                wgeo=$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null || true)
+                gx=$(printf '%s\n' "$wgeo" | awk -F= '/^X=/{print $2}')
+                gy=$(printf '%s\n' "$wgeo" | awk -F= '/^Y=/{print $2}')
+                gwd=$(printf '%s\n' "$wgeo" | awk -F= '/^WIDTH=/{print $2}')
+                ght=$(printf '%s\n' "$wgeo" | awk -F= '/^HEIGHT=/{print $2}')
+                win_done=0
+                if is_uint "${gx:-}" && is_uint "${gy:-}" && is_uint "${gwd:-}" && is_uint "${ght:-}" \
+                        && [ "$gwd" -gt 40 ] && [ "$ght" -gt 40 ] \
+                        && [ "${XCTRL_NO_FFMPEG:-0}" != "1" ] && ff_usable; then
+                    # Grabbing the window rectangle is ~3x faster than
+                    # `import -window`, at the cost of seeing through occluders.
+                    if ffmpeg_capture "$out" "$is_jpeg" "$dual" "$dualw" "$quality" \
+                            "$gx" "$gy" "$gwd" "$ght" "$maxw"; then
+                        win_done=1
+                        [ -z "$dual" ] || view_first=1
+                        echo "note: window grabbed as a screen rectangle (occluded parts show through)" >&2
+                    fi
+                fi
+                if [ "$win_done" -eq 0 ] && ! capture -window "$wid"; then
+                    # Per-window capture is unreliable on 4K/composited setups;
+                    # fall back to grabbing the window rectangle off the root.
+                    if is_uint "${gx:-}" && is_uint "${gy:-}" && is_uint "${gwd:-}" && is_uint "${ght:-}"; then
+                        echo "WARN: per-window capture failed; grabbed the window rectangle off the screen instead (occluded parts show through)" >&2
+                        capture -window root -crop "${gwd}x${ght}+${gx}+${gy}" \
+                            || die "window capture failed (4K screens: use --crop instead)"
+                    else
+                        die "window capture failed (4K screens: use --crop instead)"
+                    fi
+                fi
+            elif [ -n "$crop" ]; then
+                # root capture + crop: reliable on 4K/multi-monitor where
+                # per-window capture may fail
+                capture -window root -crop "$crop" || die "cropped capture failed"
+            else
+                # A busy X server occasionally hands back an empty frame; one
+                # short retry covers it without masking a real failure.
+                if ! capture -window root; then
+                    sleep 0.25
+                    capture -window root || die "screen capture failed"
+                fi
+            fi
         fi
         [ -s "$out" ] || die "capture produced no data: $out"
 
         orig=$(img_size "$out")
         [ -n "$orig" ] || die "cannot read image size: $out"
 
+        final="$orig"
         if [ "$maxw" -gt 0 ] && [ "${orig%x*}" -gt "$maxw" ]; then
             tmp="${out}.tmp.$$"
-            case "$out" in
-                *.jpg|*.jpeg|*.JPG|*.JPEG)
-                    im_convert "$out" -resize "${maxw}x>" -quality "$quality" "$tmp" || { rm -f "$tmp"; die "downscale failed"; } ;;
-                *)
-                    im_convert "$out" -resize "${maxw}x>" "$tmp" || { rm -f "$tmp"; die "downscale failed"; } ;;
-            esac
+            if [ -n "$IM_MODE" ]; then
+                case "$out" in
+                    *.jpg|*.jpeg|*.JPG|*.JPEG)
+                        im_convert "$out" -resize "${maxw}x>" -quality "$quality" "$tmp" || { rm -f "$tmp"; die "downscale failed"; } ;;
+                    *)
+                        im_convert "$out" -resize "${maxw}x>" "$tmp" || { rm -f "$tmp"; die "downscale failed"; } ;;
+                esac
+            else
+                ff_resize "$out" "$tmp" "$maxw" "$is_jpeg" "$quality" || { rm -f "$tmp"; die "downscale failed"; }
+            fi
             mv -f "$tmp" "$out" || die "cannot replace $out"
+            final=$(img_size "$out")
+            [ -n "$final" ] || die "cannot read image size: $out"
         fi
 
-        final=$(img_size "$out")
-        [ -n "$final" ] || die "cannot read image size: $out"
         fw=${final%x*}; fh=${final#*x}
         off_x=0; off_y=0
 
@@ -811,8 +1335,17 @@ except Exception:
             else
                 scale="1.000"
             fi
+            # Window captures are relative to the window; record the window
+            # origin so coord/click --view can return screen coords directly.
+            winpos=$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null || true)
+            wox=$(printf '%s\n' "$winpos" | awk -F= '/^X=/{print $2}')
+            woy=$(printf '%s\n' "$winpos" | awk -F= '/^Y=/{print $2}')
+            if is_uint "${wox:-}" && is_uint "${woy:-}" 2>/dev/null; then
+                off_x=$wox; off_y=$woy
+            fi
             echo "saved: $out"
             echo "image: $final  window: $wid  scale: $scale (coords relative to window)"
+            [ "$off_x" = "0" ] && [ "$off_y" = "0" ] || echo "window origin: +${off_x}+${off_y}  (coord/click --view add it automatically)"
         else
             sg=$(screen_geometry)
             sw=${sg%x*}; shgt=${sg#*x}
@@ -825,47 +1358,72 @@ except Exception:
             echo "image: $final  screen: ${sw:-?}x${shgt:-?}  scale: $scale"
         fi
 
-        if [ -n "$since" ]; then
-            [ -s "$since" ] || die "--since baseline not found: $since"
-            bsize=$(img_size "$since")
-            if [ "$bsize" != "$final" ]; then
-                echo "WARN: --since baseline is $bsize but capture is $final; keeping full image" >&2
-                echo "delta: skipped (size mismatch)"
-            else
-                bbox=$(im_convert "$since" "$out" -compose difference -composite \
-                       -colorspace Gray -threshold 10% -format '%@' info: 2>/dev/null || true)
-                if [[ "$bbox" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)$ ]] \
-                   && [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -gt 0 ]; then
-                    dw=${BASH_REMATCH[1]}; dh=${BASH_REMATCH[2]}
-                    dx=${BASH_REMATCH[3]}; dy=${BASH_REMATCH[4]}
-                    pad=24
-                    nx=$(( dx - pad )); [ "$nx" -lt 0 ] && nx=0
-                    ny=$(( dy - pad )); [ "$ny" -lt 0 ] && ny=0
-                    nw=$(( dw + dx - nx + pad )); [ "$nw" -gt $(( fw - nx )) ] && nw=$(( fw - nx ))
-                    nh=$(( dh + dy - ny + pad )); [ "$nh" -gt $(( fh - ny )) ] && nh=$(( fh - ny ))
-                    dtmp="${out}.delta.$$"
-                    # +repage first: --crop captures carry a page offset, which
-                    # would otherwise shift the delta crop off-canvas
-                    im_convert "$out" +repage -crop "${nw}x${nh}+${nx}+${ny}" +repage "$dtmp" \
-                        || { rm -f "$dtmp"; die "delta crop failed"; }
-                    mv -f "$dtmp" "$out" || die "cannot replace $out"
-                    echo "delta: ${nw}x${nh}+${nx}+${ny}  (base_coord = delta_offset + image_coord, then apply scale/offset above)"
+        # A cheap downscaled preview is produced by default: on a 4K screen a
+        # native PNG costs 3-4x the vision tokens of a 1280px view. When the
+        # ffmpeg path ran, the preview already came out of the same grab.
+        dscale=""
+        if [ -n "$dual" ]; then
+            if [ "$view_first" -eq 0 ]; then
+                mkdir -p "$(dirname "$dual")" 2>/dev/null || true
+                dtmp="${dual}.tmp.$$"
+                d_jpeg=0
+                case "$dual" in *.jpg|*.jpeg|*.JPG|*.JPEG) d_jpeg=1 ;; esac
+                if [ -n "$IM_MODE" ]; then
+                    if [ "$d_jpeg" -eq 1 ]; then
+                        im_convert "$out" -resize "${dualw}x>" -quality "$quality" "$dtmp" || { rm -f "$dtmp"; die "view preview failed"; }
+                    else
+                        im_convert "$out" -resize "${dualw}x>" "$dtmp" || { rm -f "$dtmp"; die "view preview failed"; }
+                    fi
                 else
-                    echo "delta: none (identical to $since)"
+                    ff_resize "$out" "$dtmp" "$dualw" "$d_jpeg" "$quality" || { rm -f "$dtmp"; die "view preview failed"; }
                 fi
+                mv -f "$dtmp" "$dual" || die "cannot replace $dual"
+            fi
+            dfinal=$(img_size "$dual")
+            dfw=${dfinal%x*}
+            # view-scale maps view-image coords to SCREEN coords (not main-image coords)
+            if [ -n "$crop" ]; then
+                bw=${crop%%x*}
+            elif [ -n "$win_id" ]; then
+                bw=${orig%x*}
+            else
+                sg=$(screen_geometry); bw=${sg%x*}
+            fi
+            if [ -n "$bw" ] && [ "$dfw" -gt 0 ]; then
+                dscale=$(awk -v w="$bw" -v i="$dfw" 'BEGIN { printf "%.3f", w / i }')
+            else
+                dscale="1.000"
+            fi
+            echo "view: $dual  image: $dfinal  view-scale: $dscale"
+        fi
+        # Annotations go on the image the caller actually reads. Drawing on the
+        # 4K original costs ~600ms (PNG decode + re-encode); the 1280px view is
+        # the same picture at ~40ms, and the overlay lands where the eye is.
+        ann_img="$out"; ann_jpeg="$is_jpeg"; ann_scale="$scale"
+        ann_ox="$off_x"; ann_oy="$off_y"
+        ann_w="$fw"; ann_h="$fh"; ann_size="$final"
+        if [ -n "$dual" ] && [ -f "$dual" ]; then
+            ann_dims=$(img_size "$dual")
+            if [ -n "$ann_dims" ]; then
+                ann_img="$dual"; ann_w=${ann_dims%x*}; ann_h=${ann_dims#*x}
+                ann_scale="$dscale"; ann_size="$dfinal"
+                case "$dual" in
+                    *.jpg|*.jpeg|*.JPG|*.JPEG) ann_jpeg=1 ;;
+                    *)                         ann_jpeg=0 ;;
+                esac
             fi
         fi
 
         if [ "$grid" -gt 0 ]; then
             # coarsen the step until the grid stays readable (<= ~80 lines total)
             while :; do
-                nv=$(awk -v f="$fw" -v s="$scale" -v g="$grid" 'BEGIN { printf "%d", int(f * s / g) + 1 }')
-                nh=$(awk -v f="$fh" -v s="$scale" -v g="$grid" 'BEGIN { printf "%d", int(f * s / g) + 1 }')
+                nv=$(awk -v f="$ann_w" -v s="$ann_scale" -v g="$grid" 'BEGIN { printf "%d", int(f * s / g) + 1 }')
+                nh=$(awk -v f="$ann_h" -v s="$ann_scale" -v g="$grid" 'BEGIN { printf "%d", int(f * s / g) + 1 }')
                 [ $(( nv + nh )) -le 80 ] && break
                 grid=$(( grid * 2 ))
             done
-            lines=$(awk -v fw="$fw" -v fh="$fh" -v ox="$off_x" -v oy="$off_y" \
-                         -v g="$grid" -v s="$scale" 'BEGIN {
+            lines=$(awk -v fw="$ann_w" -v fh="$ann_h" -v ox="$ann_ox" -v oy="$ann_oy" \
+                         -v g="$grid" -v s="$ann_scale" 'BEGIN {
                 step = g / s;
                 for (i = 0; ; i++) {
                     ix = i * step; if (ix > fw) break;
@@ -880,9 +1438,9 @@ except Exception:
             while read -r kind a b; do
                 [ -n "$kind" ] || continue
                 if [ "$kind" = "V" ]; then
-                    gargs+=(-draw "line $a,0 $a,$fh")
+                    gargs+=(-draw "line $a,0 $a,$ann_h")
                 else
-                    gargs+=(-draw "line 0,$a $fw,$a")
+                    gargs+=(-draw "line 0,$a $ann_w,$a")
                 fi
             done <<< "$lines"
             gargs+=(-fill 'rgba(0,229,255,0.95)' -undercolor 'rgba(0,0,0,0.55)' -pointsize 13)
@@ -894,77 +1452,100 @@ except Exception:
                     gargs+=(-annotate "+2+$(( a + 14 ))" "$b")
                 fi
             done <<< "$lines"
-            gtmp="${out}.grid.$$"
+            gtmp="${ann_img}.grid.$$"
             # +repage first: cropped captures keep virtual-page geometry
             # (+X+Y offset), and -annotate positions relative to the PAGE,
             # not the image — labels would land outside the canvas otherwise.
-            if [ "$is_jpeg" -eq 1 ]; then
-                im_convert "$out" +repage "${gargs[@]}" -quality "$quality" "$gtmp" || { rm -f "$gtmp"; die "grid draw failed"; }
+            if [ "$ann_jpeg" -eq 1 ]; then
+                im_convert "$ann_img" +repage "${gargs[@]}" -quality "$quality" "$gtmp" || { rm -f "$gtmp"; die "grid draw failed"; }
             else
-                im_convert "$out" +repage "${gargs[@]}" "$gtmp" || { rm -f "$gtmp"; die "grid draw failed"; }
+                im_convert "$ann_img" +repage "${gargs[@]}" "$gtmp" || { rm -f "$gtmp"; die "grid draw failed"; }
             fi
-            mv -f "$gtmp" "$out" || die "cannot replace $out"
-            echo "grid: step ${grid}px (labels are screen coords)"
+            mv -f "$gtmp" "$ann_img" || die "cannot replace $ann_img"
+            echo "grid: step ${grid}px (labels are screen coords; drawn on $(basename "$ann_img"))"
         fi
 
         if [ -n "$mark" ]; then
-            [ -n "$IM_MODE" ] || die "ImageMagick not found (need import/identify or magick)"
             mx=${mark%,*}; my=${mark#*,}
-            ix=$(awk -v x="$mx" -v o="$off_x" -v s="$scale" 'BEGIN { printf "%.0f", (x-o)/s }')
-            iy=$(awk -v y="$my" -v o="$off_y" -v s="$scale" 'BEGIN { printf "%.0f", (y-o)/s }')
-            if [ "$ix" -lt 0 ] || [ "$iy" -lt 0 ] || [ "$ix" -ge "$fw" ] || [ "$iy" -ge "$fh" ]; then
-                die "--mark ($mx,$my) is outside the captured image (${final})"
+            ix=$(awk -v x="$mx" -v o="$ann_ox" -v s="$ann_scale" 'BEGIN { printf "%.0f", (x-o)/s }')
+            iy=$(awk -v y="$my" -v o="$ann_oy" -v s="$ann_scale" 'BEGIN { printf "%.0f", (y-o)/s }')
+            if [ "$ix" -lt 0 ] || [ "$iy" -lt 0 ] || [ "$ix" -ge "$ann_w" ] || [ "$iy" -ge "$ann_h" ]; then
+                die "--mark ($mx,$my) is outside the captured image (${ann_size})"
             fi
-            mtmp="${out}.mark.$$"
-            if [ "$is_jpeg" -eq 1 ]; then
-                im_convert "$out" -stroke '#ff2222' -strokewidth 2 -fill none \
-                    -draw "line $((ix-24)),$iy $((ix+24)),$iy line $ix,$((iy-24)) $ix,$((iy+24)) circle $ix,$iy $((ix+10)),$iy" \
+            mr=$(( ann_w / 40 )); [ "$mr" -lt 8 ] && mr=8
+            mtmp="${ann_img}.mark.$$"
+            if [ "$ann_jpeg" -eq 1 ]; then
+                im_convert "$ann_img" -stroke '#ff2222' -strokewidth 2 -fill none \
+                    -draw "line $((ix-mr)),$iy $((ix+mr)),$iy line $ix,$((iy-mr)) $ix,$((iy+mr)) circle $ix,$iy $((ix+mr/3)),$iy" \
                     -quality "$quality" "$mtmp" || { rm -f "$mtmp"; die "cannot draw mark"; }
             else
-                im_convert "$out" -stroke '#ff2222' -strokewidth 2 -fill none \
-                    -draw "line $((ix-24)),$iy $((ix+24)),$iy line $ix,$((iy-24)) $ix,$((iy+24)) circle $ix,$iy $((ix+10)),$iy" \
+                im_convert "$ann_img" -stroke '#ff2222' -strokewidth 2 -fill none \
+                    -draw "line $((ix-mr)),$iy $((ix+mr)),$iy line $ix,$((iy-mr)) $ix,$((iy+mr)) circle $ix,$iy $((ix+mr/3)),$iy" \
                     "$mtmp" || { rm -f "$mtmp"; die "cannot draw mark"; }
             fi
-            mv -f "$mtmp" "$out" || die "cannot replace $out"
-            echo "mark: screen ($mx,$my) -> image ($ix,$iy)"
+            mv -f "$mtmp" "$ann_img" || die "cannot replace $ann_img"
+            echo "mark: screen ($mx,$my) -> image ($ix,$iy) on $(basename "$ann_img")"
         fi
+
+        state_write "$out" "$scale" "$off_x" "$off_y" "$dual" "${dscale:-$scale}"
 
         if [ -n "$dual" ]; then
-            dtmp="${dual}.tmp.$$"
-            case "$dual" in
-                *.jpg|*.jpeg|*.JPG|*.JPEG)
-                    im_convert "$out" -resize "${dualw}x>" -quality "$quality" "$dtmp" || { rm -f "$dtmp"; die "dual preview failed"; } ;;
-                *)
-                    im_convert "$out" -resize "${dualw}x>" "$dtmp" || { rm -f "$dtmp"; die "dual preview failed"; } ;;
-            esac
-            mv -f "$dtmp" "$dual" || die "cannot replace $dual"
-            dfinal=$(img_size "$dual")
-            dfw=${dfinal%x*}
-            # view-scale maps dual-image coords to SCREEN coords (not main-image coords)
-            if [ -n "$crop" ]; then
-                bw=${crop%%x*}
-            elif [ -n "$win_id" ]; then
-                bw=${orig%x*}
+            if [ "$dual" = "$out" ]; then
+                echo "open: $out  (region is already ≤${dualw}px wide; this image IS the view — click --view <x> <y> works on it)"
             else
-                sg=$(screen_geometry); bw=${sg%x*}
+                echo "open: $dual  (vision input: read this one; click --view <x> <y> takes its coords directly)"
             fi
-            if [ -n "$bw" ] && [ "$dfw" -gt 0 ]; then
-                dscale=$(awk -v w="$bw" -v i="$dfw" 'BEGIN { printf "%.3f", w / i }')
-            else
-                dscale="1.000"
-            fi
-            echo "dual: $dual  image: $dfinal  view-scale: $dscale (coords on the dual image; screen = offset + coord * view_scale)"
         fi
-
         if awk -v s="$scale" 'BEGIN { exit !(s > 1.001) }'; then
-            echo "hint: multiply image coords by scale before clicking (or use: $0 coord <x> <y> $scale)"
+            echo "hint: native coords need *scale; prefer click --view <x> <y> on the view image, or $0 coord --view <x> <y>"
         fi
         ;;
 
     coord)
+        if [ "${1:-}" = "--view" ] || [ "${1:-}" = "--last" ]; then
+            shift
+            [ $# -ge 2 ] || die "usage: coord --view <x> <y>   (coords measured on the last shot's view image)"
+            [ -f "$STATE_FILE" ] || die "--view: no previous shot recorded (run shot first)"
+            state_load
+            awk -v x="$1" -v y="$2" -v s="$XCTRL_VIEW_SCALE" -v ox="$XCTRL_OFF_X" -v oy="$XCTRL_OFF_Y" \
+                'BEGIN { printf "%d %d\n", ox + x*s, oy + y*s }'
+            exit 0
+        fi
         [ $# -ge 3 ] || die "usage: coord <img_x> <img_y> <scale> [offset_x offset_y]"
         awk -v x="$1" -v y="$2" -v s="$3" -v ox="${4:-0}" -v oy="${5:-0}" \
             'BEGIN { printf "%d %d\n", ox + x*s, oy + y*s }'
+        ;;
+
+    state)
+        state_load
+        if [ ! -f "$STATE_FILE" ]; then
+            echo "no shot recorded yet ($STATE_FILE)"
+            exit 0
+        fi
+        echo "state: $STATE_FILE"
+        echo "shot : ${XCTRL_OUT:-?}"
+        echo "view : ${XCTRL_VIEW:-none}"
+        echo "scale: ${XCTRL_SCALE}  view-scale: ${XCTRL_VIEW_SCALE}  offset: +${XCTRL_OFF_X}+${XCTRL_OFF_Y}"
+        echo "age  : $(( $(date +%s) - ${XCTRL_TS:-0} ))s"
+        if [ -z "${XCTRL_VIEW:-}" ]; then
+            echo "note : last shot had no view image (--no-view); --view falls back to native coords"
+        elif [ ! -f "$XCTRL_VIEW" ]; then
+            echo "stale: view image is gone — re-shoot before using --view"
+        fi
+        if [ -n "${XCTRL_OUT:-}" ] && [ ! -f "$XCTRL_OUT" ]; then
+            echo "stale: main image is gone"
+        fi
+        ;;
+
+    log)
+        n=20
+        if [ "${1:-}" = "path" ]; then echo "$JOURNAL"; exit 0; fi
+        if [ "${1:-}" = "-n" ]; then n="${2:-20}"; shift 2 || true; fi
+        if [ ! -f "$JOURNAL" ]; then
+            echo "no journal yet ($JOURNAL)"
+            exit 0
+        fi
+        tail -n "$n" "$JOURNAL"
         ;;
 
     *)
