@@ -9,16 +9,16 @@
 ## 特性
 
 - **核心零编译、纯 bash**：只依赖 `xdotool` + 一个截屏后端（ImageMagick **或** ffmpeg，二选一）；可选的 `ui` 语义命令才需要系统 Python + AT-SPI
-- **截图**：全屏 / 指定窗口 / 区域裁剪；默认附带 1280px 预览（`<out>.view.jpg`）、JPEG 质量控制、`--grid` 坐标网格、`--mark` 十字复核、`--cursor` 叠加指针
+- **截图**：全屏 / 指定窗口 / 区域裁剪 / 增量变化（`--since`）；默认附带 1280px 预览（`<out>.view.jpg`）、JPEG 质量控制、`--grid` 坐标网格、`--mark` 十字复核、`--cursor` 叠加指针
 - **快照快**：检测到 ffmpeg 时走 x11grab，一次抓取同时产出原生图与 view（4K 全屏 0.40s，ImageMagick 回退 0.93s）
 - **坐标免手算**：`shot` 记录几何到 state 文件，`click --view` / `coord --view` 直接把 view 图坐标换算成屏幕坐标；`--dry-run` 只换算不动鼠标
 - **鼠标**：移动、单击、双击、右键、拖拽、滚轮（会占用用户的真实光标），支持按键编号
 - **键盘 / 剪贴板**：组合键、文本输入（中文/emoji 自动走剪贴板并恢复）、`clipboard get/set`
-- **动作编排**：`act` 宏一次执行多步（宏内可直接写 `click view <x> <y>` 用 view 坐标）、`waitfor win/change` 条件等待、`click --verify` 点击像素验证
+- **动作编排**：`act` 宏一次执行多步（宏内可直接写 `click view <x> <y>` 用 view 坐标，也支持 `shot`/`waitfor`/`ui` 感知步骤，一次往返完成「动作→等待→截图」）、`waitfor win/change` 条件等待、`click --verify` 点击像素验证、`XCTRL_FAST=1` 缩短动作间歇
 - **窗口**：按标题搜索、列出可见窗口、激活、查询几何
 - **并发与可观测**：`flock` 单飞（多个 agent 不会抢光标，只读命令不排队）+ JSONL 动作日志（`log`）
-- **语义定位（可选）**：`ui tree/find/click` 走 AT-SPI，按控件名定位；Qt/DDE 几何不可信时自动拒绝点击
-- **自检**：`selftest.sh` 34 项，不移动鼠标、不点击、不按键
+- **语义定位（可选）**：`ui tree/find/click` 走 AT-SPI，按控件名定位，`--app/--win/--roles` 限定遍历范围（省 DBus 往返与输出）；Qt/DDE 几何不可信时自动拒绝点击
+- **自检**：`selftest.sh` 47 项，不移动鼠标、不点击、不按键
 
 ## 依赖
 
@@ -81,7 +81,9 @@ git clone https://github.com/ja-plus/x11-computer-use ~/.claude/skills/x11-compu
 ./scripts/xctrl.sh key ctrl+c            # 组合键
 ./scripts/xctrl.sh type "中文输入"        # 非 ASCII 自动用剪贴板
 ./scripts/xctrl.sh act "click view 320 240 ; sleep 0.3 ; key Return"  # 多步宏（view 坐标）
-./scripts/xctrl.sh ui find "打开"         # AT-SPI 按控件名查找（可选）
+./scripts/xctrl.sh act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png"  # 动作+等待+截图一次往返
+./scripts/xctrl.sh shot /tmp/b.png --win 12345 --since /tmp/a.png  # 增量：只看变化区域
+./scripts/xctrl.sh ui find "打开" --win 12345 --roles "button,entry"  # AT-SPI 限定窗口/角色（可选）
 ./scripts/xctrl.sh win search "文件管理"  # 找窗口
 ./scripts/xctrl.sh log -n 10             # 最近动作日志
 ```
@@ -99,6 +101,7 @@ git clone https://github.com/ja-plus/x11-computer-use ~/.claude/skills/x11-compu
 | 等像素变化 / 等窗口出现 | 本 skill `waitfor` |
 | 往输入框塞中文 | 本 skill `type` |
 | 点前复核坐标 | 本 skill `shot --mark` / `--grid` / `click --dry-run` |
+| 循环里每轮只看变化部分 | 本 skill `shot --since` |
 
 切过来之后记得用默认 view 图 + `click --view`，token 成本和内置版同一量级。
 
@@ -130,6 +133,18 @@ dry-run: would click (1920,1200) button 1 — nothing moved, nothing clicked
 
 截图上的十字中心就是 `click 1600 900` 会命中的位置。
 
+### 窗口截图与增量截图
+
+`--win` 只截单个窗口（客户区），体积通常比全屏小一个数量级；有合成器的桌面下被遮挡也能截全（4K 上 `import -window` 失败时自动回退为按窗口矩形抓屏，被遮挡部分会透出来）。图片坐标是窗口相对坐标，`--view` 换算会自动加窗口 origin。
+
+循环操作时不必每轮分析整张图：`--since` 只保留相对上一张的变化区域（无变化输出 `delta: none`）：
+
+```bash
+./scripts/xctrl.sh shot /tmp/b.png --win 12345 --since /tmp/a.png   # delta: none 或 delta: WxH+X+Y
+```
+
+`--since` 要求基线与本次的截取配置/尺寸一致（不一致会 WARN 并保留整图）；delta 图坐标先加 `delta:` 行偏移再按 scale/origin 换算；它隐含 `--no-view`、不更新 `--view` state、不与 `--mark`/`--grid`/`--cursor` 同用，且需要 ImageMagick。响应快的应用可设 `XCTRL_FAST=1` 把动作后间歇从 0.2–0.5s 降到 0.05s，慢应用靠 `waitfor`/`--verify` 兜底。
+
 ## 性能
 
 4K（3840×2160）实测，稳态多次取中位数：
@@ -141,12 +156,13 @@ dry-run: would click (1920,1200) button 1 — nothing moved, nothing clicked
 | `shot --win` | ~0.53s | 按窗口矩形抓屏，比 `import -window` 快 3 倍 |
 | `shot --grid` / `--mark` | ~0.50s | 标注画在 view 图上（画 4K 原图要 0.95s） |
 | `shot --crop 900x600` | ~0.30s | 小区域保留 `import`，ffmpeg 启动开销划不来；宽度 ≤1280 时主图直接当 view |
+| `shot --since`（增量） | ~0.40s / ~0.58s | ImageMagick / ffmpeg 路径；含一次抓屏 + 差异裁剪 |
 | `move` / `click` | ~0.10s | 含 flock 单飞与进程启动 |
 | `pos` / `log` / `coord` | ~0.05s | |
 
 没有 ffmpeg 时全屏截图约 0.93s（`import` + `convert` 两次编码）。一次「看一眼 → 点一下」的脚本侧开销约 0.9s，其余是模型推理时间。
 
-想进一步压：`click --view` 省掉坐标换算往返；连续多步用 `act` 合并成一次调用；只关心局部时用 `--crop`。
+想进一步压：`click --view` 省掉坐标换算往返；连续多步用 `act` 合并成一次调用（带 `shot`/`waitfor` 感知步骤可把「点→等→看」压成一次往返）；只关心局部时用 `--crop`；循环里用 `--since` 只分析变化区；响应快的应用加 `XCTRL_FAST=1`。
 
 ## 目录结构
 
@@ -169,7 +185,7 @@ x11-computer-use/
 ./scripts/selftest.sh
 ```
 
-37 项检查：环境、截图/缩放/网格、默认 view 预览与 state、`click/coord --view` 换算、`--dry-run` 不动指针、小区域不重复生成 view、`act` 的 view 坐标换算、`waitfor` 超时、剪贴板读写、锁不阻塞只读命令、`ui` 降级等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原），state/journal 走临时目录，不碰真实会话。
+47 项检查：环境、截图/缩放/网格、默认 view 预览与 state、`click/coord --view` 换算、`--dry-run` 不动指针、小区域不重复生成 view、`act` 的 view 坐标与感知步骤、`--since` 增量/尺寸回退/state 隔离、`waitfor` 超时、剪贴板读写、锁不阻塞只读命令、`ui` 降级与 `--app/--win/--roles` 过滤等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原），state/journal 走临时目录，不碰真实会话。
 
 ## 安全约定
 
@@ -185,6 +201,8 @@ x11-computer-use/
 - 仅 X11；Wayland 原生窗口不可控
 - 非 ASCII 输入依赖 `xclip`/`xsel` 和焦点窗口；终端里粘贴键通常是 `ctrl+shift+v`（见 `references/troubleshooting.md`）
 - 4K 屏上 `import -window` 常失败，脚本会自动回退成"按窗口矩形抓屏幕"（被遮挡的部分会透出来）；窗口在前台时没有差别
+- `--since` 需要 ImageMagick（纯 ffmpeg 兜底时不可用）；基线须与本次截取配置/尺寸一致
+- `ui --win` 匹配的是 AT-SPI frame 名：GTK/Chrome 与 X11 标题一致，Qt/DDE 桥常报对象名（如 `DMainWindow`），此时改用 `--app`；`--roles` 的角色名也以实际树为准（DDE 报 `button` 而非 `push button`）
 
 ## License
 

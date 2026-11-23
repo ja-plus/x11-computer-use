@@ -1,11 +1,11 @@
 ---
 name: x11-computer-use
-description: "X11 桌面鼠标键盘注入与截屏控制。通过 xdotool 控制指针移动/点击/拖拽/滚轮/键盘输入，通过 ImageMagick import 截取全屏/窗口/区域；默认产出 1280px view 预览并可用 click --view 直接按 view 坐标点击（免手算 scale），支持坐标网格复核（--grid）、指针十字（--cursor）、点击像素验证（--verify）、条件等待（waitfor）、宏序列（act）、剪贴板读写、AT-SPI 语义控件树（ui tree/find/click）、flock 单飞调度与动作日志（log）。当用户要求操作 GUI、点击界面元素、自动化桌面操作、截屏查看屏幕内容、移动鼠标、滚动页面、模拟键盘按键时使用；尤其适合只截某个窗口/区域、按控件名定位、从界面抠文本、等像素变化这类宿主内置 computer-use 做不到的操作。Trigger words: 控制鼠标、点击、点一下、拖拽、滚动、滚轮、模拟按键、输入文字到窗口、截屏、看屏幕、GUI automation, click, move mouse, scroll, screenshot, xdotool."
+description: "X11 桌面鼠标键盘注入与截屏控制。通过 xdotool 控制指针移动/点击/拖拽/滚轮/键盘输入，通过 ImageMagick import 或 ffmpeg x11grab 截取全屏/窗口/区域/增量变化（--since）；默认产出 1280px view 预览并可用 click --view 直接按 view 坐标点击（免手算 scale），支持坐标网格复核（--grid）、指针十字（--cursor）、点击像素验证（--verify）、条件等待（waitfor）、含感知步骤的宏序列（act）、剪贴板读写、AT-SPI 语义控件树（ui tree/find/click，--app/--win/--roles 过滤）、flock 单飞调度与动作日志（log）、XCTRL_FAST 缩短动作间歇。当用户要求操作 GUI、点击界面元素、自动化桌面操作、截屏查看屏幕内容、移动鼠标、滚动页面、模拟键盘按键时使用；尤其适合只截某个窗口/区域、按控件名定位、从界面抠文本、等像素变化这类宿主内置 computer-use 做不到的操作。Trigger words: 控制鼠标、点击、点一下、拖拽、滚动、滚轮、模拟按键、输入文字到窗口、截屏、看屏幕、GUI automation, click, move mouse, scroll, screenshot, xdotool."
 license: MIT
 compatibility: Linux X11 会话（Wayland 下仅对 XWayland 窗口生效）；需要 xdotool 与「截屏后端」任选其一——ImageMagick 6/7（import/identify 或 magick，功能最全）或 ffmpeg（4.4+，x11grab；无 ImageMagick 时自动降级，此时 --grid/--mark/--cursor 不可用）；剪贴板读写需 xclip 或 xsel；ui 子命令需 at-spi2-core（缺失时优雅报错）；已在 Deepin 25、3840×2160 实测。所有系统环境变量都有兜底默认值（DISPLAY 缺省 :0），无需预先 export。
 metadata:
   author: ja-plus
-  version: 1.7.1
+  version: 1.8.0
 ---
 
 # X11 Computer Use
@@ -27,7 +27,8 @@ metadata:
 | 等某个像素变化 / 等窗口出现再动手 | **本 skill** `waitfor` | 内置版只有固定时长 wait |
 | 点前往输入框塞中文 | **本 skill** `type`（自动走剪贴板） | 内置版对非 ASCII 不可靠 |
 | 点前复核坐标对不对 | **本 skill** `shot --mark` / `--grid` | 内置版没有标注能力 |
-| 长链路批量操作 | **本 skill** `act` 宏 | 一次 round-trip 跑多步 |
+| 长链路批量操作 | **本 skill** `act` 宏 | 一次 round-trip 跑多步，还可带 `shot`/`waitfor`/`ui` 感知步骤 |
+| 循环里每轮只看变化部分 | **本 skill** `shot --since` | 增量裁剪，无变化直接报 `delta: none` |
 
 一句话：**闭环操作走内置版，需要"窗口级/语义级/条件等待"时切本 skill。** 切过来之后仍按本文件的工作流走，默认 view 图 + `click --view`，token 成本与内置版同一量级。
 
@@ -84,11 +85,14 @@ metadata:
 
 ## 标准工作流
 
-1. 截屏：`<skill>/scripts/xctrl.sh shot /tmp/screen.png`。脚本默认同时写出 `/tmp/screen.view.jpg`（宽 1280）并在输出里给出 `view-scale`，**看图只打开这张 view 图**——原生 4K PNG 的视觉 token 是它的 3~4 倍。
-2. 在 view 图上量坐标，直接 `click --view <x> <y>`：脚本读上一次 shot 记录的 `view-scale` 和偏移自动换算成屏幕坐标，**不用手算**。坐标拿不准就重截一张 `shot /tmp/s.png --grid`，网格标签已经是屏幕坐标。
-3. **有 AT-SPI 时优先语义定位**：`ui find "<按钮文字>"` 直接拿到控件中心坐标（需 `sudo apt install at-spi2-core`，见 `ui` 命令），比看图估坐标准。DDE/Qt 应用只信 `ui find` 的清单，别信它的坐标（见已知坑）。
-4. 执行动作，多步操作合并成一条 `act` 宏：`act "click view 320 240 ; sleep 0.5 ; key Return"`。宏内写 `click view <x> <y>` 就直接用 view 图坐标，脚本自己换算；不写 `view` 则按屏幕坐标处理。
-5. 验证结果：`click --verify` 自动对比点击点周边像素；等 UI 响应用 `waitfor change <x> <y>` / `waitfor win "<标题>"` 代替盲目 sleep；最后再截屏确认。
+1. **先语义后图像**：有 AT-SPI 时先 `ui find "<按钮文字>" --win <id|标题>`（加 `--roles "button,entry"` 更省），拿到 `center=(x,y)` 就直接 `ui click`，全程不用截图；Qt/DDE 几何不可信或无控件树时才走视觉
+2. 视觉兜底时截屏：`shot /tmp/screen.png`（只关心某个应用就加 `--win <id|标题>`）。脚本默认同时写出 `/tmp/screen.view.jpg`（宽 1280）并在输出里给出 `view-scale`，**看图只打开这张 view 图**——原生 4K PNG 的视觉 token 是它的 3~4 倍
+3. 在 view 图上量坐标，直接 `click --view <x> <y>`：脚本读上一次 shot 记录的 `view-scale` 和偏移自动换算成屏幕坐标，**不用手算**。坐标拿不准就重截一张 `shot /tmp/s.png --grid`，网格标签已经是屏幕坐标
+4. 执行动作，**把「动作→等待→截图」合并成一条 `act`**（省模型往返）：`act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png --win 12345"`；宏内 `click view <x> <y>` 用 view 坐标，不写 `view` 则按屏幕坐标
+5. 验证结果：`click --verify` 自动对比点击点周边像素；等 UI 响应用 `waitfor change` / `waitfor win` 代替盲目 sleep
+6. **循环里用增量截图**：下一轮 `shot /tmp/b.png --win <id> --since /tmp/a.png`，只把变化区域交给模型；`delta: none` 表示界面没变，可直接跳过分析（增量图不更新 `--view` state，坐标按 `delta:` 行偏移手算）
+
+响应快的应用可设 `XCTRL_FAST=1` 把动作后固定间歇从 0.2–0.5s 降到 0.05s；慢应用不要开，靠 `waitfor`/`--verify` 兜底。
 
 ## 坐标（v1.6 起不用手算）
 
@@ -135,6 +139,7 @@ $S rclick <x> <y>             # 右键
 $S drag <x1> <y1> <x2> <y2>   # 拖拽
 $S scroll <x> <y> <clicks>    # 移动+滚轮；正数向下滚，负数向上滚
 $S act "click view 320 240 ; sleep 0.5 ; key Return"  # 宏：view 坐标，一条命令跑多步
+$S act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png --win 12345"  # 宏含感知步骤，一次往返闭环
 $S type "<text>"              # 向焦点窗口输入文本；非 ASCII 自动走剪贴板
 $S type --paste-key ctrl+shift+v "<text>"  # 终端里粘贴键通常是 ctrl+shift+v
 $S key ctrl+c                 # 按键组合（ctrl+c / Return / alt+F4 / super）
@@ -143,8 +148,9 @@ $S clipboard set "<text>"     # 写剪贴板；省略参数时从 stdin 读
 $S waitfor win "<标题>"        # 阻塞等待匹配窗口出现（默认 10s 超时）
 $S waitfor change <x> <y>     # 阻塞等待 (x,y) 附近像素变化（等 UI 响应）
 $S ui tree                    # AT-SPI 语义控件树（角色/名称/坐标）
-$S ui find "<按钮文字>"        # 按名称找控件，输出 center=(x,y)
-$S ui click "<按钮文字>"       # 语义点击第一个匹配控件的中心
+$S ui tree --win <id|标题> --roles "button,entry"   # 只走目标窗口的可操作控件（省 DBus 往返与 token）
+$S ui find "<按钮文字>"        # 按名称找控件，输出 center=(x,y)；同样支持 --app/--win/--roles
+$S ui click "<按钮文字>"       # 语义点击第一个匹配控件的中心；支持 --app/--win 限定范围
 $S win search "<标题关键词>"    # 列出匹配窗口：id | 几何 | 标题
 $S win list                   # 列出所有可见窗口（最上层在前）
 $S win activate <id|标题>      # 激活（聚焦+置顶）窗口
@@ -160,6 +166,8 @@ $S shot /tmp/out.png --dual /tmp/v.jpg        # 自定义 view 路径
 $S shot /tmp/out.png --grid 200               # 叠加坐标网格（标签=屏幕坐标）〔需 ImageMagick〕
 $S shot /tmp/out.jpg --quality 80             # JPEG + 质量
 $S shot /tmp/out.png --mark 1600,900           # 画十字复核目标坐标〔需 ImageMagick〕
+$S shot /tmp/b.png --win 12345 --since /tmp/a.png  # 增量：只保留相对上一张的变化区域〔需 ImageMagick〕
+XCTRL_FAST=1 $S act "..."     # 动作后间歇 0.2-0.5s -> 0.05s（仅响应快的应用）
 $S coord <img_x> <img_y> <scale> [off_x off_y] # 图片坐标 -> 屏幕坐标
 $S coord --view <x> <y>       # 用上次 shot 的 view 几何换算
 $S state                      # 上次 shot 的 scale/偏移/时间
@@ -188,6 +196,10 @@ $S log -n 20                  # 最近 20 条动作日志（含退出码/耗时�
 - **`--view` 的 `view-scale`**：view 图坐标 × view-scale + 偏移 = 屏幕坐标；`--crop`/`--win` 的偏移由脚本记录并自动加。
 - **只有 ffmpeg、没有 ImageMagick 时**：`shot` 全部变体照常（含 `--win`，用 x11grab 直接抓窗口 id），但 `--grid`/`--mark`/`--cursor` 会在抓屏前报错，`--verify`/`waitfor change` 只输出「变了/没变」而无像素计数。这是设计上的降级，不是故障。
 - **view 不放大**：窗口比 1280 窄时 view 保持原尺寸（`view-scale` = 1.000），别把 1280 当成固定宽度去反推。
+- **`--since` 基线要同配置同尺寸**：上一张与本次的截取方式（`--win`/`--crop`/`--max-width`）须一致，尺寸不同会 WARN 并保留整图；`delta: none` 表示界面没变。delta 图坐标是局部值：屏幕 = 上方 origin + (delta 偏移 + 图片坐标) × scale；它隐含 `--no-view` 且**不更新 `--view` state**（别拿旧 state 点增量图）；不与 `--mark`/`--grid`/`--cursor` 同用，且需 ImageMagick。
+- **`--roles` 的角色名以实际树为准**：不同 toolkit 报名不同（实测 DDE 的 GTK/Qt 桥报 `button` 而非 `push button`）；先 `ui tree --win <id>` 看一眼再填过滤值。
+- **`ui --win` 匹配的是 AT-SPI frame 名，不是 X11 标题**：GTK/Chrome 通常两者一致；Qt/DDE 桥常报对象名（如 `DMainWindow`），此时会报 `no AT-SPI frame title` 并提示改用 `--app <应用名>`。传 X11 id 时脚本先 `getwindowname` 转标题再匹配。
+- **`XCTRL_FAST` 只缩动作间歇**：`waitfor` 轮询间隔不变；慢应用开了可能点空，须配合 `click --verify` / `waitfor` 复核。
 
 更多排障细节见 `references/troubleshooting.md`。
 
@@ -210,17 +222,18 @@ $S log -n 20                  # 最近 20 条动作日志（含退出码/耗时�
 | `shot --grid` / `--mark` | ~0.50s | 标注画在 view 上；画 4K 原图要 0.95s |
 | `shot --crop 900x600` | ~0.30s | 小区域 `import` 更快；宽度 ≤1280 时不再另生成 view，主图即 view |
 | `shot --max-width 1920` | ~0.70s | 多一次缩放转码，非默认路径 |
+| `shot --since`（增量） | ~0.40s / ~0.58s | ImageMagick / ffmpeg 路径；含一次抓屏 + 差异裁剪，`delta: none` 时开销相同 |
 | `move` / `click` | ~0.10s | 含 flock 与 bash 启动 |
 | `pos` / `log` / `coord` | ~0.05s | |
 
 一次「看一眼 → 点一下 → 再看一眼」的脚本侧开销约 **0.9s**，其余时间在模型推理。参考：同类 ffmpeg + lossless WebP 链路单张 1280 图约 0.52s，我们 0.40s 出两张。
 
-想更快：`click --view` 省掉换算往返；连续多步用 `act` 合并成一次调用；区域操作优先 `--crop`（比全屏快一半）。`XCTRL_NO_FFMPEG=1` 可强制回退（回退后全屏截图约 0.93s，但需装着 ImageMagick，否则直接报错）。
+想更快：`click --view` 省掉换算往返；连续多步用 `act` 合并成一次调用（还能带 `shot`/`waitfor` 感知步骤，把「点→等→看」压成一次往返）；区域操作优先 `--crop`（比全屏快一半）；循环里用 `--since` 只分析变化区；响应快的应用加 `XCTRL_FAST=1`。`XCTRL_NO_FFMPEG=1` 可强制回退（回退后全屏截图约 0.93s，但需装着 ImageMagick，否则直接报错）。
 
 ## 局限（须如实告知用户）
 
 - 坐标默认靠截图推断；AT-SPI 可用时能按控件名定位，但 DDE/Qt 应用只信名字不信坐标。
 - 仅 X11 可用；Wayland 下只影响 XWayland 应用。
 - 动的是用户真实光标，没有独立后台指针；操作期间用户无法正常用鼠标。
-- 没有 ImageMagick 时（纯 ffmpeg 兜底）：`--grid`/`--mark`/`--cursor` 不可用；`--verify`/`waitfor change` 只回答「变了/没变」，没有像素计数。
+- 没有 ImageMagick 时（纯 ffmpeg 兜底）：`--grid`/`--mark`/`--cursor`/`--since` 不可用；`--verify`/`waitfor change` 只回答「变了/没变」，没有像素计数。
 - view 预览永不放大：窗口比 1280 窄时 view 就是原始尺寸（`view-scale` 相应变成 1.000）。
