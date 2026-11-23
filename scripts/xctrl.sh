@@ -34,7 +34,9 @@
 #   scroll <x> <y> <clicks>        Move + wheel scroll; positive = down, negative = up
 #   act "<cmd> ; <cmd> ; ..."      Run several xctrl commands in one round-trip.
 #                                  Steps: click/dclick/rclick/move/scroll/type/
-#                                  key/drag/sleep/pos/coord/win/clipboard.
+#                                  key/drag/sleep/pos/coord/win/clipboard/
+#                                  shot/waitfor/ui (perception steps let one
+#                                  call do act -> wait -> capture).
 #                                  `click view <x> <y>` inside a macro takes the
 #                                  last screenshot's view coordinates.
 #                                  Stops at first failure; ';' inside quoted
@@ -52,6 +54,9 @@
 #                                  elements with names/roles/coords)
 #   ui find <text>                 Find elements whose name contains <text>
 #   ui click <text>                Click the first matching element's center.
+#                                  tree/find/click accept --app <substr>,
+#                                  --win <id|title-substr>, --roles r1,r2 to
+#                                  scope the walk (fewer DBus trips, less output)
 #                                  Requires at-spi2-core (sudo apt install
 #                                  at-spi2-core); degrades with a clear error
 #   win search <name>              List window ids matching name (id | geometry | title)
@@ -61,7 +66,7 @@
 #   shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>]
 #              [--max-width <px>] [--quality <1-100>] [--mark <x,y>]
 #              [--grid [step]] [--dual <path>] [--dual-width <px>]
-#              [--cursor] [--no-view]
+#              [--cursor] [--no-view] [--since <prev.png>]
 #                                  Capture screen / window / region. Writes a
 #                                  1280px preview (<out>.view.jpg) unless
 #                                  --no-view; --cursor stamps the pointer.
@@ -73,11 +78,18 @@
 #                                  200; auto-coarsens when too dense)
 #                                  --dual sets a custom preview path
 #                                  --mark draws a crosshair at screen (x,y)
+#                                  --since keeps only the region changed vs a
+#                                  previous capture (delta: none when identical);
+#                                  implies --no-view, leaves --view state alone,
+#                                  needs ImageMagick; not with mark/grid/cursor
 #   coord <x> <y> <scale> [off_x off_y]
 #                                  Convert image coords to screen coords
 #   coord --view <x> <y>           Same, using the last shot's view geometry
 #   state                          Show the last shot's geometry and age
 #   log [-n <count>] | log path    Recent action journal (JSONL)
+#
+# Env: XCTRL_FAST=1 shrinks post-action pauses (0.15-0.5s -> 0.05s) for
+#      responsive apps; pair with waitfor / click --verify on slow ones.
 #
 # Exit codes: 0 ok, 1 usage/action error, 2 environment error, 4 not found.
 
@@ -90,6 +102,12 @@ SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ORIG_ARGS="$*"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+# XCTRL_FAST=1 shrinks post-action settles for responsive apps; slow apps
+# should rely on waitfor / click --verify rather than these fixed pauses.
+pause() {
+    if [ -n "${XCTRL_FAST:-}" ]; then sleep 0.05; else sleep "$1"; fi
+}
 
 # --- run state / journal / single-flight lock ---------------------------
 # Everything runtime-scoped lives in XDG_RUNTIME_DIR (fallback /tmp) and is
@@ -478,12 +496,12 @@ paste_text() {
         printf '%s' "$ptext" | xsel --clipboard --input >/dev/null 2>&1 || { rm -f "$oldfile"; die "cannot write clipboard"; }
     fi
 
-    sleep 0.15
+    pause 0.15
     if ! xdotool key --clearmodifiers -- "$pastekey"; then
         rm -f "$oldfile"
         die "paste key '$pastekey' failed (try --paste-key ctrl+shift+v for terminals)"
     fi
-    sleep 0.3
+    pause 0.3
 
     if [ "$had" -eq 1 ]; then
         if [ "$clipper" = "xclip" ]; then
@@ -527,7 +545,9 @@ Usage: xctrl.sh <command> [args...]
                                  Block until pixels change near (x,y)
   ui tree|find <text>|click <text>
                                  AT-SPI semantic tree / find / click (needs
-                                 at-spi2-core; graceful error if missing)
+                                 at-spi2-core; graceful error if missing).
+                                 --app/--win/--roles scope the walk to one
+                                 app/window/role set (--win takes id or title)
   win search <name>              List windows matching name (id | geometry | title)
   win list                       List all visible windows (topmost first)
   win activate <id|name>         Activate (focus+raise) a window by id or title
@@ -535,7 +555,7 @@ Usage: xctrl.sh <command> [args...]
   shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>]
              [--max-width <px>] [--quality <1-100>] [--mark <x,y>]
              [--grid [step]] [--dual <path>] [--dual-width <px>]
-             [--cursor] [--no-view]
+             [--cursor] [--no-view] [--since <prev.png>]
                                  Capture screen / window / region. A downscaled
                                  preview (<out>.view.jpg, 1280px) is written by
                                  default -- read that one, click --view on it,
@@ -543,12 +563,15 @@ Usage: xctrl.sh <command> [args...]
                                  --cursor stamps the pointer position (import
                                  does not draw the cursor itself).
                                  --no-view skips the preview.
+                                 --since keeps only the region changed vs
+                                 prev.png ("delta: none" when identical);
+                                 implies --no-view and needs ImageMagick.
                                  --grid overlays a coordinate grid labeled in screen
                                  coords (default step 200, auto-coarsens when dense).
   act "<cmd> ; <cmd> ; ..."      Run several xctrl commands in one round-trip
                                  (steps: click/dclick/rclick/move/scroll/type/key/
-                                 drag/sleep/pos/coord/win/clipboard; stops at
-                                 first failure; no ';' inside quoted text)
+                                 drag/sleep/pos/coord/win/clipboard/shot/waitfor/ui;
+                                 stops at first failure; no ';' inside quoted text)
                                  `click view <x> <y>` uses the last shot's
                                  view coordinates instead of screen coordinates
   coord <x> <y> <scale> [off_x off_y]
@@ -556,6 +579,7 @@ Usage: xctrl.sh <command> [args...]
   coord --view <x> <y>           Same, using the last shot's view-scale/offset
   state                          Show the last shot's geometry and its age
   log [-n <count>] | log path    Recent action journal (JSONL, with exit codes)
+Env: XCTRL_FAST=1                Shrink post-action pauses to 0.05s
 EOF
 }
 
@@ -729,7 +753,7 @@ except Exception:
         warp "$x" "$y" || die "mousemove failed at ($x,$y)"
         xdotool click --delay 60 "$btn" || die "click failed at ($x,$y)"
         if [ "$verify" -eq 1 ]; then
-            sleep 0.5
+            pause 0.5
             af=$(mktemp /tmp/xctrl_vfy_a_XXXXXX.png)
             grab_region "$af" "$rw" "$rh" "$rx" "$ry" \
                 || { rm -f "$bf" "$af"; die "verify: after-capture failed"; }
@@ -758,7 +782,7 @@ except Exception:
                 fi
             fi
         else
-            sleep 0.3
+            pause 0.3
         fi
         ;;
 
@@ -767,7 +791,7 @@ except Exception:
         require_x11
         warp "$1" "$2" || die "mousemove failed at ($1,$2)"
         xdotool click --repeat 2 --delay 120 1 || die "double click failed at ($1,$2)"
-        sleep 0.3
+        pause 0.3
         ;;
 
     rclick)
@@ -775,7 +799,7 @@ except Exception:
         require_x11
         warp "$1" "$2" || die "mousemove failed at ($1,$2)"
         xdotool click 3 || die "right click failed at ($1,$2)"
-        sleep 0.3
+        pause 0.3
         ;;
 
     drag)
@@ -785,7 +809,7 @@ except Exception:
         xdotool mousedown 1 || die "mousedown failed at ($1,$2)"
         warp "$3" "$4" || { xdotool mouseup 1; die "mousemove failed at ($3,$4)"; }
         xdotool mouseup 1 || die "mouseup failed at ($3,$4)"
-        sleep 0.3
+        pause 0.3
         ;;
 
     scroll)
@@ -800,11 +824,11 @@ except Exception:
             n=$(( 0 - $3 ))
             xdotool click --repeat "$n" --delay 60 4 || die "scroll up failed at ($1,$2)"
         fi
-        sleep 0.2
+        pause 0.2
         ;;
 
     act)
-        [ $# -ge 1 ] || die 'usage: act "<cmd> [args] ; <cmd> [args] ; ..."  (steps: click/dclick/rclick/move/scroll/type/key/drag/sleep; ";" inside quoted text is not supported)'
+        [ $# -ge 1 ] || die 'usage: act "<cmd> [args] ; <cmd> [args] ; ..."  (steps: click/dclick/rclick/move/scroll/type/key/drag/sleep/shot/waitfor/ui; ";" inside quoted text is not supported)'
         stepno=0
         rest="$1"
         while [ -n "$rest" ]; do
@@ -845,7 +869,7 @@ except Exception:
                             || die "act: step $stepno failed: $step"
                     fi
                     ;;
-                move|scroll|type|key|drag|pos|coord|win|clipboard)
+                move|scroll|type|key|drag|pos|coord|win|clipboard|shot|waitfor|ui)
                     XCTRL_IN_ACT=1 "$0" "$scmd" "${sargv[@]:1}" \
                         || die "act: step $stepno failed: $step"
                     ;;
@@ -967,7 +991,7 @@ except Exception:
         [ $# -ge 1 ] || die "usage: key <combo>  e.g. ctrl+c / Return / alt+F4"
         require_x11
         xdotool key --delay 60 -- "$1" || die "key '$1' failed (use X keysym names: Return, Escape, Tab, super ...)"
-        sleep 0.2
+        pause 0.2
         ;;
 
     clipboard)
@@ -1007,18 +1031,35 @@ except Exception:
         uidump="$SKILL_DIR/scripts/uidump.py"
         [ -f "$uidump" ] || die "uidump.py not found next to xctrl.sh"
         need_tool /usr/bin/python3
+        # --win accepts an X11 id; AT-SPI only knows titles, so translate first
+        uargs=()
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --win)
+                    [ $# -ge 2 ] || die "--win needs a value"
+                    wv="$2"
+                    case "$wv" in
+                        ''|*[!0-9]*) : ;;
+                        *) need_tool xdotool
+                           wv=$(xdotool getwindowname "$wv" 2>/dev/null || true)
+                           [ -n "$wv" ] || die "ui: window id '$2' has no title" ;;
+                    esac
+                    uargs+=(--win "$wv"); shift 2 ;;
+                *) uargs+=("$1"); shift ;;
+            esac
+        done
         case "$sub" in
             tree)
-                exec /usr/bin/python3 "$uidump" tree "$@"
+                exec /usr/bin/python3 "$uidump" tree "${uargs[@]}"
                 ;;
             find)
-                [ $# -ge 1 ] || die "usage: ui find <name-substring>"
-                exec /usr/bin/python3 "$uidump" find "$1"
+                [ ${#uargs[@]} -ge 1 ] || die "usage: ui find <name-substring> [--app s] [--win s] [--roles r1,r2]"
+                exec /usr/bin/python3 "$uidump" find "${uargs[@]}"
                 ;;
             click)
-                [ $# -ge 1 ] || die "usage: ui click <name-substring>"
+                [ ${#uargs[@]} -ge 1 ] || die "usage: ui click <name-substring> [--app s] [--win s]"
                 require_x11
-                found=$(/usr/bin/python3 "$uidump" find "$1" 2>&1) || true
+                found=$(/usr/bin/python3 "$uidump" find "${uargs[@]}" 2>&1) || true
                 first=$(printf '%s\n' "$found" | grep -m1 'center=(-\{0,1\}[0-9]') || true
                 if [ -n "$first" ]; then
                     cx=$(printf '%s' "$first" | sed -n 's/.*center=(\(-\{0,1\}[0-9]*\),\(-\{0,1\}[0-9]*\)).*/\1/p')
@@ -1028,6 +1069,9 @@ except Exception:
                     warp "$cx" "$cy" || die "mousemove failed at ($cx,$cy)"
                     xdotool click --delay 60 1 || die "click failed at ($cx,$cy)"
                     sleep 0.3
+                elif printf '%s\n' "$found" | grep -q 'no AT-SPI frame title'; then
+                    fmsg=$(printf '%s\n' "$found" | grep -m1 'ERROR:')
+                    die "ui click: ${fmsg#ERROR: }"
                 elif printf '%s\n' "$found" | grep -q 'center=none'; then
                     names=$(printf '%s\n' "$found" | head -3 | tr '\n' ' ' | cut -c1-200)
                     die "ui click: matched '$1' but the app reports no trustworthy geometry (Qt/DDE limitation). Locate visually instead: shot --grid + click by coordinate. Matches: $names"
@@ -1084,10 +1128,10 @@ except Exception:
         ;;
 
     shot)
-        [ $# -ge 1 ] || die "usage: shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>] [--max-width <px>] [--quality <1-100>] [--mark <x,y>] [--grid [step]]"
+        [ $# -ge 1 ] || die "usage: shot <out> [--win <id|name>] [--crop <WxH+X+Y>] [--delay <sec>] [--max-width <px>] [--quality <1-100>] [--mark <x,y>] [--grid [step]] [--since <prev.png>]"
         out="$1"; shift
         win_id=""; crop=""; delay=0; maxw=0; quality=85; mark=""; grid=0
-        dual=""; dualw=1280; cursor=0; noview=0
+        dual=""; dualw=1280; cursor=0; noview=0; since=""
         while [ $# -gt 0 ]; do
             case "$1" in
                 --win)       [ $# -ge 2 ] || die "--win needs a value";        win_id="$2";  shift 2 ;;
@@ -1101,6 +1145,7 @@ except Exception:
                              [ $# -ge 2 ] || die "--dual-width needs a value"; dualw="$2";   shift 2 ;;
                 --cursor)    cursor=1; shift ;;
                 --no-view)   noview=1; shift ;;
+                --since)     [ $# -ge 2 ] || die "--since needs a value";      since="$2";   shift 2 ;;
                 --grid)
                     grid=200
                     shift
@@ -1134,6 +1179,16 @@ except Exception:
             if [ -n "$crop" ]; then
                 [[ "$crop" =~ ^[0-9]+x[0-9]+[+-][0-9]+[+-][0-9]+$ ]] || die "--mark with --crop needs an explicit +X+Y offset"
             fi
+        fi
+        if [ -n "$since" ]; then
+            [ -z "$mark" ] || die "--since is not supported with --mark"
+            [ "$cursor" -eq 0 ] || die "--since is not supported with --cursor"
+            [ "$grid" -eq 0 ] || die "--since is not supported with --grid"
+            # A delta image spans only the changed region, so the view/state
+            # math (which assumes the view spans the whole capture) cannot
+            # apply; keep the previous --view state untouched instead.
+            noview=1; dual=""
+            [ -n "$IM_MODE" ] || die "--since diffs with ImageMagick and needs it (import/identify, or magick); on ffmpeg-only boxes re-shoot the full frame"
         fi
         # Overlays are drawn with ImageMagick. Fail here rather than after a
         # (possibly slow) 4K capture we cannot annotate.
@@ -1358,6 +1413,37 @@ except Exception:
             echo "image: $final  screen: ${sw:-?}x${shgt:-?}  scale: $scale"
         fi
 
+        if [ -n "$since" ]; then
+            [ -s "$since" ] || die "--since baseline not found: $since"
+            bsize=$(img_size "$since")
+            if [ "$bsize" != "$final" ]; then
+                echo "WARN: --since baseline is $bsize but capture is $final; keeping full image" >&2
+                echo "delta: skipped (size mismatch)"
+            else
+                bbox=$(im_convert "$since" "$out" -compose difference -composite \
+                       -colorspace Gray -threshold 10% -format '%@' info: 2>/dev/null || true)
+                if [[ "$bbox" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)$ ]] \
+                   && [ "${BASH_REMATCH[1]}" -gt 0 ] && [ "${BASH_REMATCH[2]}" -gt 0 ]; then
+                    dw=${BASH_REMATCH[1]}; dh=${BASH_REMATCH[2]}
+                    dx=${BASH_REMATCH[3]}; dy=${BASH_REMATCH[4]}
+                    pad=24
+                    nx=$(( dx - pad )); [ "$nx" -lt 0 ] && nx=0
+                    ny=$(( dy - pad )); [ "$ny" -lt 0 ] && ny=0
+                    nw=$(( dw + dx - nx + pad )); [ "$nw" -gt $(( fw - nx )) ] && nw=$(( fw - nx ))
+                    nh=$(( dh + dy - ny + pad )); [ "$nh" -gt $(( fh - ny )) ] && nh=$(( fh - ny ))
+                    dtmp="${out}.delta.$$"
+                    # +repage first: --crop captures carry a page offset, which
+                    # would otherwise shift the delta crop off-canvas
+                    im_convert "$out" +repage -crop "${nw}x${nh}+${nx}+${ny}" +repage "$dtmp" \
+                        || { rm -f "$dtmp"; die "delta crop failed"; }
+                    mv -f "$dtmp" "$out" || die "cannot replace $out"
+                    echo "delta: ${nw}x${nh}+${nx}+${ny}  (delta-local coords: screen = origin above + (delta_offset + image_coord) * scale)"
+                else
+                    echo "delta: none (identical to $since)"
+                fi
+            fi
+        fi
+
         # A cheap downscaled preview is produced by default: on a 4K screen a
         # native PNG costs 3-4x the vision tokens of a 1280px view. When the
         # ffmpeg path ran, the preview already came out of the same grab.
@@ -1487,7 +1573,11 @@ except Exception:
             echo "mark: screen ($mx,$my) -> image ($ix,$iy) on $(basename "$ann_img")"
         fi
 
-        state_write "$out" "$scale" "$off_x" "$off_y" "$dual" "${dscale:-$scale}"
+        if [ -z "$since" ]; then
+            state_write "$out" "$scale" "$off_x" "$off_y" "$dual" "${dscale:-$scale}"
+        else
+            echo "note: --since shot does not update --view state (delta coords need the delta offset above)"
+        fi
 
         if [ -n "$dual" ]; then
             if [ "$dual" = "$out" ]; then
