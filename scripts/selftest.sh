@@ -162,5 +162,70 @@ else
     esac
 fi
 
+# 18. act perception steps (shot inside a macro; failure propagates)
+if "$S" act "pos ; shot $TMP/act.png --max-width 320 ; coord 1 2 1" >/dev/null 2>&1 \
+        && [ -s "$TMP/act.png" ]; then
+    ok "act runs shot step"
+else
+    bad "act runs shot step"
+fi
+if "$S" act "pos ; waitfor win xctrl-selftest-no-such-window --timeout 1" >/dev/null 2>&1; then
+    bad "act stops at failed waitfor"
+else
+    ok "act stops at failed waitfor"
+fi
+
+# 19. shot --since delta reporting
+if "$S" shot "$TMP/s1.png" --crop 400x300+0+0 >/dev/null 2>&1; then
+    convert "$TMP/s1.png" -fill red -draw "rectangle 10,10 60,40" "$TMP/s_prev.png" 2>/dev/null
+    if out=$("$S" shot "$TMP/s2.png" --crop 400x300+0+0 --since "$TMP/s_prev.png" 2>&1) \
+            && printf '%s' "$out" | grep -q '^delta: [0-9]'; then
+        ok "shot --since reports changed region"
+    else
+        bad "shot --since reports changed region"
+    fi
+    convert "$TMP/s1.png" -resize 50% "$TMP/s_small.png" 2>/dev/null
+    if out=$("$S" shot "$TMP/s3.png" --crop 400x300+0+0 --since "$TMP/s_small.png" 2>&1) \
+            && printf '%s' "$out" | grep -q 'delta: skipped'; then
+        ok "shot --since size mismatch falls back"
+    else
+        bad "shot --since size mismatch falls back"
+    fi
+else
+    bad "shot --since baseline capture"
+fi
+if "$S" shot "$TMP/s4.png" --since "$TMP/s1.png" --grid 200 >/dev/null 2>&1; then
+    bad "shot --since rejects --grid"
+else
+    ok "shot --since rejects --grid"
+fi
+
+# 20. ui scoping flags
+if "$S" ui tree --roles "push button,entry" >/dev/null 2>&1; then
+    ok "ui tree --roles runs"
+else
+    bad "ui tree --roles runs"
+fi
+if "$S" ui tree --roles >/dev/null 2>&1; then
+    bad "ui --roles without value rejected"
+else
+    ok "ui --roles without value rejected"
+fi
+if "$S" ui tree --win 999999999 >/dev/null 2>&1; then
+    bad "ui --win unknown id rejected"
+else
+    ok "ui --win unknown id rejected"
+fi
+
+# 21. ui --win with no matching AT-SPI frame explains the Qt/DDE naming gap
+if out=$("$S" ui tree --win xctrl-selftest-no-such-frame 2>&1); then
+    bad "ui --win unmatched frame exits non-zero"
+else
+    case "$out" in
+        *"no AT-SPI frame title"*|*"accessibility bus"*) ok "ui --win unmatched frame hints" ;;
+        *) bad "ui --win unmatched frame hints" ;;
+    esac
+fi
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
