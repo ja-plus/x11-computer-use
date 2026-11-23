@@ -1,11 +1,11 @@
 ---
 name: x11-computer-use
-description: "X11 桌面鼠标键盘注入与截屏控制。通过 xdotool 控制指针移动/点击/拖拽/滚轮/键盘输入，通过 ImageMagick import 截取全屏/窗口/区域；支持坐标网格复核（--grid）、点击像素验证（--verify）、双输出截图（--dual）、条件等待（waitfor）、宏序列（act）、剪贴板读写、AT-SPI 语义控件树（ui tree/find/click）。当用户要求操作 GUI、点击界面元素、自动化桌面操作、截屏查看屏幕内容、移动鼠标、滚动页面、模拟键盘按键时使用。Trigger words: 控制鼠标、点击、点一下、拖拽、滚动、滚轮、模拟按键、输入文字到窗口、截屏、看屏幕、GUI automation, click, move mouse, scroll, screenshot, xdotool."
+description: "X11 桌面鼠标键盘注入与截屏控制。通过 xdotool 控制指针移动/点击/拖拽/滚轮/键盘输入，通过 ImageMagick import 截取全屏/窗口/区域/增量变化（--since）；支持坐标网格复核（--grid）、点击像素验证（--verify）、双输出截图（--dual）、条件等待（waitfor）、含感知步骤的宏序列（act）、剪贴板读写、AT-SPI 语义控件树（ui tree/find/click，--app/--win/--roles 过滤）。当用户要求操作 GUI、点击界面元素、自动化桌面操作、截屏查看屏幕内容、移动鼠标、滚动页面、模拟键盘按键时使用。Trigger words: 控制鼠标、点击、点一下、拖拽、滚动、滚轮、模拟按键、输入文字到窗口、截屏、看屏幕、GUI automation, click, move mouse, scroll, screenshot, xdotool."
 license: MIT
 compatibility: Linux X11 会话（Wayland 下仅对 XWayland 窗口生效）；需要 xdotool 与 ImageMagick 6/7（import/identify 或 magick）；剪贴板读写需 xclip 或 xsel；ui 子命令需 at-spi2-core（缺失时优雅报错）；已在 Deepin 25、3840×2160 实测。
 metadata:
   author: ja-plus
-  version: 1.5.0
+  version: 1.6.0
 ---
 
 # X11 Computer Use
@@ -41,13 +41,16 @@ metadata:
 
 ## 标准工作流
 
-1. 截屏看清屏幕：`<skill>/scripts/xctrl.sh shot /tmp/screen.png --dual /tmp/screen_view.jpg --dual-width 1280`——**一条命令同时产出原生 PNG（点击换算用）和缩小 JPG（看图用）**，输出里的 `view-scale` 用于换算视图坐标
-2. 用图片查看工具打开截图，定位目标元素坐标。**坐标拿不准时重截一张加 `--grid`**：网格标签就是屏幕坐标，按刻度报坐标能显著减小误差
-3. **有 AT-SPI 时优先语义定位**：`ui find "<按钮文字>"` 直接拿到控件中心坐标（需 `sudo apt install at-spi2-core`，见 `ui` 命令），比看图估坐标准
-4. 执行动作，多步操作合并成一条 `act` 宏：`act "click 960 540 ; sleep 0.5 ; type hi ; key Return"`
-5. 验证结果：`click --verify` 自动对比点击点周边像素；等 UI 响应用 `waitfor change <x> <y>` / `waitfor win "<标题>"` 代替盲目 sleep；最后再截屏确认
+1. **先语义后图像**：有 AT-SPI 时先 `ui find "<按钮文字>" --win <id|标题>`（加 `--roles "button,entry"` 更省），拿到 `center=(x,y)` 就直接 `ui click`，全程不用截图；Qt/DDE 几何不可信或无控件树时才走视觉
+2. 视觉兜底时**截窗口不截全屏**：`shot /tmp/w.jpg --win <id|标题> --quality 80`（体积约为全屏的十几分之一）；需要全屏时用 `--dual /tmp/view.jpg --dual-width 1280` 一条命令产出原生 PNG（点击换算用）+ 缩小 JPG（看图用）
+3. 用图片查看工具打开截图定位坐标。**坐标拿不准时重截一张加 `--grid`**：网格标签就是屏幕坐标，按刻度报坐标能显著减小误差
+4. 执行动作，**把「动作→等待→截图」合并成一条 `act`**（省模型往返）：`act "click 960 540 ; waitfor change 960 540 ; shot /tmp/a.jpg --win 12345 --quality 80"`；多步输入同理 `act "click 960 540 ; type hi ; key Return"`
+5. 验证结果：`click --verify` 自动对比点击点周边像素；等 UI 响应用 `waitfor change` / `waitfor win` 代替盲目 sleep
+6. **循环里用增量截图**：下一轮 `shot /tmp/b.jpg --win <id> --since /tmp/a.jpg`，只把变化区域交给模型；输出 `delta: none` 表示界面没变，可直接跳过分析
 
-若第 1 步用了 `--max-width`（缩小截图），**必须先换算坐标**：把截图上量到的坐标乘以输出里的 `scale`，再用 `coord` 命令算一遍，见下节。
+响应快的应用可设 `XCTRL_FAST=1` 把动作后固定间歇从 0.2–0.5s 降到 0.05s；慢应用不要开，靠 `waitfor`/`--verify` 兜底。
+
+若截图用了 `--max-width`（缩小截图），**必须先换算坐标**：把截图上量到的坐标乘以输出里的 `scale`，再用 `coord` 命令算一遍，见下节。
 
 ## 截图与坐标（重要）
 
@@ -90,6 +93,7 @@ $S rclick <x> <y>             # 右键
 $S drag <x1> <y1> <x2> <y2>   # 拖拽
 $S scroll <x> <y> <clicks>    # 移动+滚轮；正数向下滚，负数向上滚
 $S act "click 960 540 ; sleep 0.5 ; key Return"   # 宏：一条命令跑多步
+$S act "click 960 540 ; waitfor change 960 540 ; shot /tmp/a.jpg --win 12345"  # 宏含感知步骤，一次往返闭环
 $S type "<text>"              # 向焦点窗口输入文本；非 ASCII 自动走剪贴板
 $S type --paste-key ctrl+shift+v "<text>"  # 终端里粘贴键通常是 ctrl+shift+v
 $S key ctrl+c                 # 按键组合（ctrl+c / Return / alt+F4 / super）
@@ -98,8 +102,9 @@ $S clipboard set "<text>"     # 写剪贴板；省略参数时从 stdin 读
 $S waitfor win "<标题>"        # 阻塞等待匹配窗口出现（默认 10s 超时）
 $S waitfor change <x> <y>     # 阻塞等待 (x,y) 附近像素变化（等 UI 响应）
 $S ui tree                    # AT-SPI 语义控件树（角色/名称/坐标）
-$S ui find "<按钮文字>"        # 按名称找控件，输出 center=(x,y)
-$S ui click "<按钮文字>"       # 语义点击第一个匹配控件的中心
+$S ui tree --win <id|标题> --roles "button,entry"   # 只走目标窗口的可操作控件（省 DBus 往返与 token）
+$S ui find "<按钮文字>"        # 按名称找控件，输出 center=(x,y)；同样支持 --app/--win/--roles
+$S ui click "<按钮文字>"       # 语义点击第一个匹配控件的中心；支持 --app/--win 限定范围
 $S win search "<标题关键词>"    # 列出匹配窗口：id | 几何 | 标题
 $S win list                   # 列出所有可见窗口（最上层在前）
 $S win activate <id|标题>      # 激活（聚焦+置顶）窗口
@@ -113,6 +118,8 @@ $S shot /tmp/out.png --dual /tmp/v.jpg        # 一次截屏额外产缩小 JPG�
 $S shot /tmp/out.png --grid 200               # 叠加坐标网格（标签=屏幕坐标）
 $S shot /tmp/out.jpg --quality 80             # JPEG + 质量
 $S shot /tmp/out.png --mark 1600,900           # 画十字复核目标坐标
+$S shot /tmp/b.png --win 12345 --since /tmp/a.png  # 增量：只保留相对上一张的变化区域
+XCTRL_FAST=1 $S act "..."     # 动作后间歇 0.2-0.5s -> 0.05s（仅响应快的应用）
 $S coord <img_x> <img_y> <scale> [off_x off_y] # 图片坐标 -> 屏幕坐标
 ```
 
@@ -132,11 +139,15 @@ $S coord <img_x> <img_y> <scale> [off_x off_y] # 图片坐标 -> 屏幕坐标
 - **`ui` 语义树需要 at-spi2-core**：未安装时报错并提示；`check` 会报告 `accessibility: ok/off`。GTK 应用可能还需 `GTK_MODULES=gail:atk-bridge`、Qt 应用需 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` 并重启应用才暴露控件树。
 - **DDE/Qt 应用的几何不可信（实测）**：Qt bridge 能给出控件名（`ui find` 有用），但窗口 frame 报 0x0、菜单项坐标是弹层局部值——`uidump` 会把这类元素标为 `center=none`，`ui click` 拒绝执行并提示回退。工作流：`ui find` 拿控件清单 → `shot --grid` 视觉定位 → 坐标点击。GTK/Electron 应用几何通常可信，`ui click` 可直接用。
 - **`--dual` 的 `view-scale`**：view 图上的坐标 × view-scale（crop 时再加偏移）= 屏幕坐标，与主图 `scale` 的换算方式相同。
+- **`--since` 基线要同配置同尺寸**：上一张与本次的截取方式（`--win`/`--crop`/`--max-width`）须一致，尺寸不同会 WARN 并保留整图；`delta: none` 表示界面没变。delta 图坐标是局部值：先加 `delta:` 行里的偏移，再按 scale/crop/窗口偏移换算；不与 `--mark`/`--grid`/`--dual` 同用。
+- **`--roles` 的角色名以实际树为准**：不同 toolkit 报名不同（实测 DDE 的 GTK/Qt 桥报 `button` 而非 `push button`）；先 `ui tree --win <id>` 看一眼再填过滤值。
+- **`ui --win` 匹配的是 AT-SPI frame 名，不是 X11 标题**：GTK/Chrome 通常两者一致；Qt/DDE 桥常报对象名（如 `DMainWindow`），此时会报 `no AT-SPI frame title` 并提示改用 `--app <应用名>`。传 X11 id 时脚本先 `getwindowname` 转标题再匹配。
+- **`XCTRL_FAST` 只缩动作间歇**：`waitfor` 轮询间隔不变；慢应用开了可能点空，须配合 `click --verify` / `waitfor` 复核。
 
 更多排障细节见 `references/troubleshooting.md`。
 
 ## 局限（须如实告知用户）
 
-- 纯坐标盲操作，无 GUI 语义——不认识按钮，只认识像素坐标。
+- 语义能力依赖 AT-SPI：未装 at-spi2-core、或应用未暴露控件树（部分 Qt/Electron 默认关闭）时，退回纯坐标视觉定位。
 - 仅 X11 可用；Wayland 下只影响 XWayland 应用。
-- 无法读取屏幕上控件的语义（无 Accessibility API），坐标依赖截图推断。
+- 不做 OCR 与图像理解：坐标来自控件树或截图推断，文本内容靠 `clipboard get` 或语义树拿。

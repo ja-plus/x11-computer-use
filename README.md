@@ -9,14 +9,14 @@
 ## 特性
 
 - **核心零编译、纯 bash**：只依赖 `xdotool` + ImageMagick；可选的 `ui` 语义命令才需要系统 Python + AT-SPI
-- **截图**：全屏 / 指定窗口 / 区域裁剪；`--max-width` 缩小、JPEG 质量控制、`--dual` 一次截屏同时产出 PNG + JPG、`--grid` 坐标网格、`--mark` 十字复核
+- **截图**：全屏 / 指定窗口 / 区域裁剪 / 增量变化（`--since`）；`--max-width` 缩小、JPEG 质量控制、`--dual` 一次截屏同时产出 PNG + JPG、`--grid` 坐标网格、`--mark` 十字复核
 - **鼠标**：移动、单击、双击、右键、拖拽、滚轮（会占用用户的真实光标），支持按键编号
 - **键盘 / 剪贴板**：组合键、文本输入（中文/emoji 自动走剪贴板并恢复）、`clipboard get/set`
-- **动作编排**：`act` 宏一次执行多步、`waitfor win/change` 条件等待、`click --verify` 点击像素验证
+- **动作编排**：`act` 宏一次执行多步（含 `shot`/`waitfor`/`ui` 感知步骤，一次往返完成「动作→等待→截图」）、`waitfor win/change` 条件等待、`click --verify` 点击像素验证、`XCTRL_FAST=1` 缩短动作间歇
 - **窗口**：按标题搜索、列出可见窗口、激活、查询几何
 - **坐标工具**：`coord` 换算、`shot --grid` 直接按屏幕坐标读刻度
-- **语义定位（可选）**：`ui tree/find/click` 走 AT-SPI，按控件名定位；Qt/DDE 几何不可信时自动拒绝点击
-- **自检**：`selftest.sh` 26 项，不移动鼠标、不点击、不按键
+- **语义定位（可选）**：`ui tree/find/click` 走 AT-SPI，按控件名定位，`--app/--win/--roles` 限定遍历范围；Qt/DDE 几何不可信时自动拒绝点击
+- **自检**：`selftest.sh` 35 项，不移动鼠标、不点击、不按键
 
 ## 依赖
 
@@ -68,6 +68,7 @@ git clone https://github.com/ja-plus/x11-computer-use ~/.claude/skills/x11-compu
 ```bash
 ./scripts/xctrl.sh check                 # 环境探测
 ./scripts/xctrl.sh shot /tmp/screen.png  # 截屏
+./scripts/xctrl.sh shot /tmp/w.png --win "文件管理"       # 只截单个窗口（体积小）
 ./scripts/xctrl.sh shot /tmp/s.png --dual /tmp/view.jpg  # PNG + 缩小 JPG
 ./scripts/xctrl.sh shot /tmp/g.png --grid 200            # 坐标网格
 ./scripts/xctrl.sh click 100 200         # 左键点击
@@ -75,6 +76,7 @@ git clone https://github.com/ja-plus/x11-computer-use ~/.claude/skills/x11-compu
 ./scripts/xctrl.sh key ctrl+c            # 组合键
 ./scripts/xctrl.sh type "中文输入"        # 非 ASCII 自动用剪贴板
 ./scripts/xctrl.sh act "click 960 540 ; sleep 0.3 ; key Return"  # 多步宏
+./scripts/xctrl.sh act "click 960 540 ; waitfor change 960 540 ; shot /tmp/a.jpg"  # 动作+等待+截图一次往返
 ./scripts/xctrl.sh ui find "打开"         # AT-SPI 按控件名查找（可选）
 ./scripts/xctrl.sh win search "文件管理"  # 找窗口
 ```
@@ -102,6 +104,32 @@ $ ./scripts/xctrl.sh coord 800 450 2.0
 
 截图上的十字中心就是 `click 1600 900` 会命中的位置。
 
+### 窗口截图
+
+`--win` 只截单个窗口（客户区，不含标题栏/阴影），图片尺寸就是窗口尺寸，体积通常比全屏小一个数量级，适合传给模型分析：
+
+```bash
+$ ./scripts/xctrl.sh win search "Tuanjie Hub"   # 先拿窗口 id
+184549379 | ... | Tuanjie Hub 1.4.6
+
+$ ./scripts/xctrl.sh shot /tmp/win.jpg --win 184549379 --quality 85
+saved: /tmp/win.jpg
+image: 1920x1203  window: 184549379  scale: 1.000 (coords relative to window)
+```
+
+`--win` 接受数字 id 或标题子串。有合成器的桌面（DDE/GNOME/KDE 等）下，窗口即使被遮挡也能截到完整内容；图片坐标是**窗口相对坐标**，换算屏幕坐标需加 `win geom <id>` 给出的窗口偏移（再乘 scale）。可与 `--max-width`、`--quality`、`--dual` 组合，不支持 `--mark`（要标点用全屏或 `--crop`）。4K 屏上若失败或得到全黑图，按“已知限制”退回 `--crop`。
+
+### 增量截图与一次往返
+
+循环操作时不必每轮分析整张图：`--since` 只保留相对上一张的变化区域（无变化输出 `delta: none`）。`act` 还支持 `shot`/`waitfor`/`ui` 感知步骤，把「动作→等待→截图」压成一次调用：
+
+```bash
+./scripts/xctrl.sh act "click 960 540 ; waitfor change 960 540 ; shot /tmp/a.jpg --win 12345 --quality 80"
+./scripts/xctrl.sh shot /tmp/b.jpg --win 12345 --since /tmp/a.jpg   # delta: none 或 delta: WxH+X+Y
+```
+
+`--since` 要求基线与本次的截取配置/尺寸一致（不一致会 WARN 并保留整图）；delta 图坐标先加 `delta:` 行偏移，再按 scale/窗口偏移换算；不与 `--mark`/`--grid`/`--dual` 同用。响应快的应用可设 `XCTRL_FAST=1` 把动作后间歇从 0.2–0.5s 降到 0.05s，慢应用靠 `waitfor`/`--verify` 兜底。
+
 ## 目录结构
 
 ```
@@ -123,7 +151,7 @@ x11-computer-use/
 ./scripts/selftest.sh
 ```
 
-26 项检查：环境、截图/缩放/网格、坐标、`act` 解析、`waitfor` 超时、剪贴板读写、`ui` 降级等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原）。
+35 项检查：环境、截图/缩放/网格/增量、坐标、`act` 解析与感知步骤、`waitfor` 超时、剪贴板读写、`ui` 降级与过滤等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原）。
 
 ## 安全约定
 
