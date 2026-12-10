@@ -91,7 +91,7 @@ metadata:
 
 ## X11 桌面工作流
 
-1. **先语义后图像**：有 AT-SPI 时先 `ui find "<按钮文字>" --win <id|标题>`（加 `--roles "button,entry"` 更省），拿到 `center=(x,y)` 就直接 `ui click`，全程不用截图；Qt/DDE 几何不可信或无控件树时才走视觉
+1. **先语义后图像**：有 AT-SPI 时先 `ui find "<按钮文字>" --exact --win <id>`，可用 `--roles` 缩小范围。用 `ui click "<按钮文字>" --exact --unique --win <id>`，遇到歧义或几何不可信时先重新定位。需要同时看图和控件时用 `observe --win <id> <out>`；只需更细的图像时用 `zoom` 裁剪现有截图。
 2. 视觉兜底时截屏：`shot /tmp/screen.png`（只关心某个应用就加 `--win <id|标题>`）。脚本默认同时写出 `/tmp/screen.view.jpg`（宽 1280）并在输出里给出 `view-scale`，**看图只打开这张 view 图**——原生 4K PNG 的视觉 token 是它的 3~4 倍
 3. 在 view 图上量坐标，直接 `click --view <x> <y>`：脚本读上一次 shot 记录的 `view-scale` 和偏移自动换算成屏幕坐标，**不用手算**。坐标拿不准就重截一张 `shot /tmp/s.png --grid`，网格标签已经是屏幕坐标
 4. 执行动作，**把「动作→等待→截图」合并成一条 `act`**（省模型往返）：`act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png --win 12345"`；宏内 `click view <x> <y>` 用 view 坐标，不写 `view` 则按屏幕坐标
@@ -139,6 +139,7 @@ $S move <x> <y>               # 移动指针（不点击）
 $S click <x> <y> [button]     # 移动+点击；button 1=左 2=中 3=右
 $S click --view <x> <y>       # 坐标取自 view 图，自动换算后点击
 $S click --shot-id <id> <x> <y> --expect-win '^设置$' --timeout 2  # 绑定截图并等待新窗口
+$S click --json --shot-id <id> <x> <y> # stdout 为 JSON，区分发送和验证状态
 $S click --view <x> <y> --dry-run  # 只打印换算结果，不动鼠标（验证坐标用）
 $S click <x> <y> --verify     # 点击并对比点击点周边像素；无变化输出 WARN
 $S dclick <x> <y>             # 双击
@@ -158,7 +159,9 @@ $S waitfor change <x> <y>     # 阻塞等待 (x,y) 附近像素变化（等 UI �
 $S ui tree                    # AT-SPI 语义控件树（角色/名称/坐标）
 $S ui tree --win <id|标题> --roles "button,entry"   # 只走目标窗口的可操作控件（省 DBus 往返与 token）
 $S ui find "<按钮文字>"        # 按名称找控件，输出 center=(x,y)；同样支持 --app/--win/--roles
-$S ui click "<按钮文字>"       # 语义点击第一个匹配控件的中心；支持 --app/--win 限定范围
+$S ui click "<按钮文字>" --exact --unique --win <id>  # 完整名匹配；多个匹配则不点
+$S observe --win <id> /tmp/window.png  # 窗口截图 + 精简 AT-SPI 控件；不切换焦点
+$S zoom /tmp/detail.png --shot-id <id> 160x100+320+200  # 按预览坐标裁剪原图并返回新 ID
 $S win search "<标题关键词>"    # 列出匹配窗口：id | 几何 | 标题
 $S win list                   # 列出所有可见窗口（最上层在前）
 $S win activate <id|标题>      # 激活（聚焦+置顶）窗口
@@ -202,7 +205,7 @@ $S log -n 20                  # 最近 20 条动作日志（含退出码/耗时�
 - **`act` 宏不做 shell 引号解析**：步骤按空白切分，`type` 的文本不能带空格或引号（引号会被原样输入）；含空格/分号的文本请单独调用 `type`。宏内 `click view <x> <y>` 用上次截图的 view 坐标，其余步骤用屏幕坐标。宏里的步骤不会单独记 journal，只记 `act` 一条。
 - **`ui` 语义树需要 at-spi2-core**：未安装时报错并提示；`check` 会报告 `accessibility: ok/off`。GTK 应用可能还需 `GTK_MODULES=gail:atk-bridge`、Qt 应用需 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` 并重启应用才暴露控件树。
 - **DDE/Qt 应用的几何不可信（实测）**：Qt bridge 能给出控件名（`ui find` 有用），但窗口 frame 报 0x0、菜单项坐标是弹层局部值——`uidump` 会把这类元素标为 `center=none`，`ui click` 拒绝执行并提示回退。工作流：`ui find` 拿控件清单 → `shot --grid` 视觉定位 → 坐标点击。GTK/Electron 应用几何通常可信，`ui click` 可直接用。
-- **截图绑定与结果等待**：有 `shot-id` 时优先用 `click --shot-id <id>`；对明确的窗口结果用 `--expect-win` / `--expect-win-gone`。如果提示点击已发出但条件超时，先重新观察，不要连点重试。
+- **截图绑定与结果等待**：有 `shot-id` 时优先用 `click --json --shot-id <id>`；对明确的窗口结果用 `--expect-win` / `--expect-win-gone`。`action_sent: true` 或 `null` 时，即使 `ok: false` 也要先重新观察，不要连点重试。`verified` 只表示指定的窗口或像素条件，不证明业务成功。`zoom` 新 ID 沿用原截图有效期，不能让旧画面变新。
 - **`--view` 的 `view-scale`**：view 图坐标 × view-scale + 偏移 = 屏幕坐标；`--crop`/`--win` 的偏移由脚本记录并自动加。
 - **只有 ffmpeg、没有 ImageMagick 时**：`shot` 全部变体照常（含 `--win`，用 x11grab 直接抓窗口 id），但 `--grid`/`--mark`/`--cursor` 会在抓屏前报错，`--verify`/`waitfor change` 只输出「变了/没变」而无像素计数。这是设计上的降级，不是故障。
 - **view 不放大**：窗口比 1280 窄时 view 保持原尺寸（`view-scale` = 1.000），别把 1280 当成固定宽度去反推。

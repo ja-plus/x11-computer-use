@@ -142,6 +142,26 @@ dry-run: would click (1920,1200) button 1 — nothing moved, nothing clicked
 
 `--expect-win` 等待新出现的可见窗口，`--expect-win-gone` 等待已有匹配窗口消失；都按窗口标题正则匹配，默认最多等 3 秒，条件满足即返回。超时表示**点击已发出、结果未确认**，不要直接重试。`--verify` 只检查附近的像素变化，基线在指针移动后、点击前采集，不能证明业务操作成功。
 
+供 agent 或脚本调用时，可为 `click` 加 `--json`：标准输出是一条 JSON 结果，诊断信息走标准错误。比如点击已发出，但没有观察到预期窗口：
+
+```json
+{"ok":false,"code":"EXPECT_TIMEOUT","action_sent":true,"verified":false,"verification":"window","exit_code":1}
+```
+
+`action_sent` 为 `false` 表示未尝试发送点击，`true` 表示 `xdotool` 已报告发送成功，`null` 表示发送状态未知。`verified: null` 表示未验证或无法判断。`ok` 只对应命令退出状态，不代表业务成功；点击已发出或发送状态未知时，应先重新观察再决定是否重试。
+
+### 窗口观察与局部放大
+
+```bash
+./scripts/xctrl.sh observe --win 12345 /tmp/settings.png
+./scripts/xctrl.sh ui click "保存" --win 12345 --roles "push button" --exact --unique
+./scripts/xctrl.sh zoom /tmp/detail.png --shot-id "$SHOT_ID" 160x100+320+200
+```
+
+`observe` 一次返回窗口截图和精简的 AT-SPI 控件清单，不切换焦点；截图和控件树分别报告状态，一项不可用时仍返回另一项。`--exact` 按完整名称匹配，不区分大小写；`--unique` 遇到多个匹配便拒绝点击。建议用数字窗口 ID 和控件角色缩小范围。
+
+`zoom` 从已保存的原生分辨率主图裁剪，不重新抓屏。`WxH+X+Y` 使用 `open:` 图片坐标（没有预览时用主图坐标），输出须是新的 `.png` 文件。点击时用新 `shot-id` 和局部图坐标；原窗口绑定和有效期不变，旧 ID 随之失效。已被 `--max-width` 缩小的主图不能用作原图。
+
 点击前不确定坐标时，用 `--mark` 在截图上画红十字：
 
 ```bash
@@ -205,7 +225,7 @@ x11-computer-use/
 
 47 项检查：环境、截图/缩放/网格、默认 view 预览与 state、`click/coord --view` 换算、`--dry-run` 不动指针、小区域不重复生成 view、`act` 的 view 坐标与感知步骤、`--since` 增量/尺寸回退/state 隔离、`waitfor` 超时、剪贴板读写、锁不阻塞只读命令、`ui` 降级与 `--app/--win/--roles` 过滤等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原），state/journal 走临时目录，不碰真实会话。
 
-`python3 scripts/test_click.py` 用模拟 X11 工具回归截图绑定、遮挡、窗口等待和像素验证，不接触真实桌面。
+`python3 scripts/test_click.py` 用模拟工具验证点击和 JSON 回执。安装 Xvfb、ImageMagick、`xprop`、`xwininfo` 和 GTK 3/AT-SPI 绑定后，可运行 `dbus-run-session -- /usr/bin/python3 scripts/test_x11.py`，在独立虚拟显示中验证 GTK 实际收到的点击次数。两套回归测试都不接触真实桌面。
 
 ## 安全约定
 

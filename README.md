@@ -138,6 +138,26 @@ Replace `SHOT_ID` with the ID returned by the preceding command. A new screensho
 
 `--expect-win` waits for a new visible window, and `--expect-win-gone` waits for an existing matching window to disappear. Both match titles using a regular expression and return as soon as the condition is met, with a default timeout of 3 seconds. A timeout means **the click was sent, but the outcome is unconfirmed**; do not retry blindly. `--verify` only checks nearby pixel changes against a baseline taken after pointer movement and before the click. It does not prove the intended operation succeeded.
 
+For automation, add `--json` to `click`. Stdout contains one JSON object; diagnostics go to stderr. For example, if a click was sent but the expected window did not appear:
+
+```json
+{"ok":false,"code":"EXPECT_TIMEOUT","action_sent":true,"verified":false,"verification":"window","exit_code":1}
+```
+
+`action_sent` is `false` if dispatch was not attempted, `true` if `xdotool` reported success, and `null` if delivery is unknown. `verified` is `null` if no check ran or the check was inconclusive. `ok` reflects the command's exit status, not the app's outcome. Re-observe before retrying when delivery is true or unknown.
+
+### Observe and zoom
+
+```bash
+./scripts/xctrl.sh observe --win 12345 /tmp/settings.png
+./scripts/xctrl.sh ui click "Save" --win 12345 --roles "push button" --exact --unique
+./scripts/xctrl.sh zoom /tmp/detail.png --shot-id "$SHOT_ID" 160x100+320+200
+```
+
+`observe` combines a window screenshot and a compact AT-SPI control list without changing focus. It reports the screenshot and tree separately and can return either one if the other is unavailable. `--exact` matches the whole control name without regard to case. `--unique` refuses ambiguous matches; prefer a numeric window ID and the appropriate role to narrow the search.
+
+`zoom` crops the saved native-size image without capturing again. Specify `WxH+X+Y` in the coordinates of `open:` (or the main image when there is no preview), use a new `.png` path, and use the returned `shot-id` with the crop's local coordinates. It inherits the original window binding and expiry, and replaces the previous ID. A scaled-down main image (for example, from `--max-width`) cannot be used as a native source.
+
 If a target is ambiguous, draw a red crosshair before clicking:
 
 ```bash
@@ -203,7 +223,7 @@ x11-computer-use/
 
 The 47 checks cover prerequisites, screenshots, resizing, grids, previews and state, `click/coord --view`, pointer preservation during `--dry-run`, preview reuse for small captures, `act` coordinates and observation steps, `--since` and its size-mismatch fallback and state isolation, `waitfor` timeouts, clipboard access, read-only commands under the action lock, and `ui` fallback and filtering. The test does not move the pointer, click, or press keys. It temporarily reads and writes the clipboard and restores it afterward. State and journal files are kept in a temporary directory.
 
-Run `python3 scripts/test_click.py` to test screenshot-bound clicks, occlusion, window waits, and pixel verification using mock X11 tools without touching the real desktop.
+Run `python3 scripts/test_click.py` for mock-based click and JSON regression tests. For real X11 input, run `dbus-run-session -- /usr/bin/python3 scripts/test_x11.py` with Xvfb, ImageMagick, `xprop`, `xwininfo`, and GTK 3/AT-SPI bindings installed. The latter starts its own virtual display and checks event counts in GTK test windows. Neither test suite uses the real desktop.
 
 ## Safety guidelines
 

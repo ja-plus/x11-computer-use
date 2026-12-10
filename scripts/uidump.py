@@ -11,11 +11,13 @@ they cut DBus round-trips as well as output size):
   --win <substr>    only top-level frames/windows whose title contains substr
   --roles r1,r2     only report these roles (e.g. "button,entry"; names vary
                     by toolkit — inspect with tree first)
+  --exact          match the full control name, case-insensitively (find/pick)
+  --unique         refuse to pick if more than one control matches (pick only)
 
 Element line format:
   [role] 'name' (x,y) WxH center=(cx,cy)
   [role] 'name' 0x0 center=none     (geometry untrusted — e.g. Qt apps under DDE)
-`center=` is appended for machine parsing (used by xctrl.sh ui click);
+`center=` is included for inspection;
 `center=none` means the bridge reports no usable geometry — do NOT click
 blindly, fall back to screenshot + --grid and pick the coordinate visually.
 
@@ -143,7 +145,7 @@ def fmt(ext):
     return f"({ext.x},{ext.y}) {ext.width}x{ext.height} center=({cx},{cy})"
 
 
-def collect(desktop, app_filter="", frame_filter="", roles=None):
+def collect(desktop, app_filter="", frame_filter="", roles=None, frames=None, pid=None):
     """Yield (app_name, elements, frame_matched) for apps matching the filters.
     frame_matched is False when a --win filter matched no frame of that app."""
     for i in range(desktop.get_child_count()):
@@ -152,6 +154,12 @@ def collect(desktop, app_filter="", frame_filter="", roles=None):
             aname = app.get_name() or ""
         except Exception:
             continue
+        if pid is not None:
+            try:
+                if app.get_process_id() != pid:
+                    continue
+            except Exception:
+                continue
         if app_filter and app_filter not in aname.lower():
             continue
         out = []
@@ -168,7 +176,10 @@ def collect(desktop, app_filter="", frame_filter="", roles=None):
                     fname = (frame.get_name() or "").lower()
                 except Exception:
                     continue
-                if frole in ('frame', 'window', 'dialog') and frame_filter in fname:
+                name_matches = fname == frame_filter if pid is not None else frame_filter in fname
+                if frole in ('frame', 'window', 'dialog') and name_matches:
+                    if frames is not None:
+                        frames.append((aname, fname))
                     matched = True
                     walk(frame, 1, 14, out)
         else:
@@ -179,25 +190,52 @@ def collect(desktop, app_filter="", frame_filter="", roles=None):
 
 
 def parse_args(argv):
-    opts = {"app": "", "win": "", "roles": None}
+    opts = {"app": "", "win": "", "roles": None, "exact": False, "unique": False, "pid": None}
     pos = []
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--app", "--win", "--roles"):
+        if a in ("--app", "--win", "--roles", "--window-pid"):
             if i + 1 >= len(argv):
                 print(f"ERROR: {a} needs a value", file=sys.stderr)
                 sys.exit(1)
             v = argv[i + 1]
             if a == "--roles":
                 opts["roles"] = {r.strip() for r in v.split(",") if r.strip()}
+            elif a == "--window-pid":
+                if not v.isascii() or not v.isdigit() or int(v) <= 0:
+                    print("ERROR: invalid window PID", file=sys.stderr)
+                    sys.exit(1)
+                opts["pid"] = int(v)
             else:
                 opts[a[2:]] = v.lower()
             i += 2
+        elif a in ("--exact", "--unique"):
+            opts[a[2:]] = True
+            i += 1
+        elif a == "--":
+            pos.extend(argv[i+1:])
+            break
         else:
             pos.append(a)
             i += 1
     return pos, opts
+
+
+def observe(desktop, title, pid):
+    """Read only the frame with the exact title and process ID, or decline."""
+    frames = []
+    results = list(collect(desktop, frame_filter=title.lower(), frames=frames, pid=pid,
+                           roles=INTERESTING_ROLES | {'button', 'heading'}))
+    if len(frames) != 1:
+        print(f"ERROR: expected one AT-SPI frame for PID {pid} and title {title!r}; found {len(frames)}",
+              file=sys.stderr)
+        return 4
+    nodes = [node for _, elements, _ in results for node in elements]
+    for _, role, name, ext in nodes[:60]:
+        print(f"[{role}] {name[:120]!r} {fmt(ext)}")
+    print(f"controls: {min(len(nodes), 60)}/{len(nodes)} (limited to interactive and status roles)")
+    return 0
 
 
 def main():
@@ -205,6 +243,10 @@ def main():
         print(__doc__)
         return 1
     mode = sys.argv[1]
+    if mode == "observe":
+        if len(sys.argv) != 4 or not sys.argv[2].isdigit() or not sys.argv[3]:
+            return 1
+        return observe(connect(), sys.argv[3], int(sys.argv[2]))
     pos, opts = parse_args(sys.argv[2:])
     desktop = connect()
 
@@ -225,28 +267,49 @@ def main():
             return 4
         return 0
 
-    if mode == "find":
-        if not pos:
-            print("usage: uidump.py find <name-substring> [--app s] [--win s] [--roles r1,r2]", file=sys.stderr)
+    if mode in ("find", "pick"):
+        if len(pos) != 1 or not pos[0]:
+            print("ERROR: expected one control name (see ui find --exact)", file=sys.stderr)
             return 1
-        needle = pos[0].lower()
-        found = 0
+        needle = pos[0].casefold()
+        matches = []
         any_frame = False
-        for _aname, out, matched in collect(desktop, opts["app"], opts["win"], opts["roles"]):
+        frames = []
+        for _aname, out, matched in collect(desktop, opts["app"], opts["win"], opts["roles"], frames, opts["pid"]):
             any_frame = any_frame or matched
             for _depth, role, name, ext in out:
-                if needle in name.lower():
-                    print(f"[{role}] {name!r} {fmt(ext)}")
-                    found += 1
-        if not found:
+                key = name.casefold()
+                if (needle == key if opts["exact"] else needle in key):
+                    matches.append((role, name, ext))
+        if opts["pid"] is not None and len(frames) != 1:
+            print("ERROR: window title and PID do not identify exactly one AT-SPI frame; no click sent",
+                  file=sys.stderr)
+            return 4
+        if not matches:
             if opts["win"] and not any_frame:
                 print(f"ERROR: no AT-SPI frame title matches '{opts['win']}'; Qt/DDE bridges "
                       f"often report object names (e.g. DMainWindow) instead of window titles "
                       f"— inspect with: ui tree --app <name>", file=sys.stderr)
             else:
-                print(f"no accessible element matching '{needle}'", file=sys.stderr)
+                print(f"no accessible element matching {pos[0]!r}", file=sys.stderr)
             return 4
-        return 0
+        if mode == "find":
+            for role, name, ext in matches:
+                print(f"[{role}] {name!r} {fmt(ext)}")
+            return 0
+        if opts["unique"] and len(matches) != 1:
+            print(f"ERROR: {len(matches)} matching controls; no click sent. Narrow by --exact, --win or --roles:",
+                  file=sys.stderr)
+            for role, name, ext in matches[:8]:
+                print(f"  [{role}] {name!r} {fmt(ext)}", file=sys.stderr)
+            return 4
+        for role, name, ext in matches:
+            if ext is not None:
+                print(ext.x + ext.width // 2, ext.y + ext.height // 2)
+                return 0
+        print("ERROR: matched control has no trustworthy geometry (Qt/DDE limitation). "
+              "Locate visually with shot --grid; no click sent", file=sys.stderr)
+        return 4
 
     print(f"unknown mode: {mode}", file=sys.stderr)
     return 1

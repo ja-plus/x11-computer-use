@@ -103,6 +103,19 @@ ORIG_ARGS="$*"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# Fixed JSON fields keep the core Bash-only; human diagnostics stay on stderr.
+click_json=0; click_code=INVALID_ARGUMENT; action_sent=false; verified=null; verification=none
+click_json_requested() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) return 0 ;;
+            --shot-id|--expect-win|--expect-win-gone|--timeout) [ $# -ge 2 ] || return 1; shift ;;
+        esac
+        shift
+    done
+    return 1
+}
+
 # XCTRL_FAST=1 shrinks post-action settles for responsive apps; slow apps
 # should rely on waitfor / click --verify rather than these fixed pauses.
 pause() {
@@ -142,6 +155,11 @@ on_exit() {
     rc=$?
     dur=$(( $(date +%s%3N 2>/dev/null || echo 0) - START_MS ))
     journal_append "$rc" "$dur"
+    if [ "$click_json" -eq 1 ]; then
+        [ "$rc" -ne 2 ] || click_code=ENVIRONMENT_ERROR
+        printf '{"ok":%s,"code":"%s","action_sent":%s,"verified":%s,"verification":"%s","exit_code":%d}\n' \
+            "$([ "$rc" -eq 0 ] && echo true || echo false)" "$click_code" "$action_sent" "$verified" "$verification" "$rc" >&3
+    fi
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 4 ]; then
         : # keep stderr clean; `log` has the record
     fi
@@ -163,10 +181,13 @@ state_load() {
 }
 
 state_write() {
+    local main="$1" view="$5"
+    [[ "$main" = /* ]] || main="$PWD/$main"
+    [[ -z "$view" || "$view" = /* ]] || view="$PWD/$view"
     mkdir -p "$STATE_DIR" 2>/dev/null || return 1
     {
-        printf 'XCTRL_OUT=%q\nXCTRL_SCALE=%q\nXCTRL_OFF_X=%q\nXCTRL_OFF_Y=%q\n' "$1" "$2" "$3" "$4"
-        printf 'XCTRL_VIEW=%q\nXCTRL_VIEW_SCALE=%q\nXCTRL_TS=%q\n' "$5" "$6" "$(date +%s)"
+        printf 'XCTRL_OUT=%q\nXCTRL_SCALE=%q\nXCTRL_OFF_X=%q\nXCTRL_OFF_Y=%q\n' "$main" "$2" "$3" "$4"
+        printf 'XCTRL_VIEW=%q\nXCTRL_VIEW_SCALE=%q\nXCTRL_TS=%q\n' "$view" "$6" "${13:-$(date +%s)}"
         printf 'XCTRL_SHOT_ID=%q\nXCTRL_IMAGE_SIZE=%q\nXCTRL_SOURCE_SIZE=%q\nXCTRL_SCREEN_SIZE=%q\nXCTRL_SHOT_WINDOW=%q\nXCTRL_WINDOW_GEOM=%q\n' \
             "$7" "$8" "$9" "${10}" "${11}" "${12}"
     } >"$STATE_FILE.tmp.$$" && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE" || return 1
@@ -184,7 +205,8 @@ pointer_hits_window() {
     for ((depth=0; depth<32; depth++)); do
         [[ "$hit" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || return 1
         (( hit == wanted )) && return 0
-        parent=$(LC_ALL=C xwininfo -id "$hit" -tree 2>/dev/null | awk '/Parent window id:/ {print $4; exit}')
+        (( hit != 0 )) || return 1
+        parent=$(LC_ALL=C timeout 1 xwininfo -id "$hit" -tree 2>/dev/null | awk '/Parent window id:/ {print $4; exit}')
         [ "$parent" != "$hit" ] && [ -n "$parent" ] || return 1
         hit="$parent"
     done
@@ -205,7 +227,7 @@ visible_windows() {
 wait_click_window() {
     local mode="$1" pattern="$2" before="$3" deadline="$4" current id
     while :; do
-        current=$(visible_windows "$pattern") || return 1
+        current=$(visible_windows "$pattern") || return 2
         if [ "$mode" = gone ]; then
             if [ -z "$current" ]; then echo "expected: matching window disappeared"; return 0; fi
         else
@@ -680,9 +702,10 @@ Usage: xctrl.sh <command> [args...]
   move <x> <y>                   Move pointer (no click)
   click <x> <y> [button] [--view|--shot-id <id>] [--dry-run]
                [--verify | --expect-win <regex> | --expect-win-gone <regex>]
-               [--timeout <seconds>]
+               [--timeout <seconds>] [--json]
                                  --shot-id binds image coordinates to a screenshot
                                  --verify checks for a local pixel change
+                                 --json separates dispatch from verification
   dclick <x> <y>                 Move + double click
   rclick <x> <y>                 Move + right click
   drag <x1> <y1> <x2> <y2>       Press at (x1,y1), move, release at (x2,y2)
@@ -700,6 +723,7 @@ Usage: xctrl.sh <command> [args...]
                                  at-spi2-core; graceful error if missing).
                                  --app/--win/--roles scope the walk to one
                                  app/window/role set (--win takes id or title)
+                                 find/click: --exact; click: --unique
   win search <name>              List windows matching name (id | geometry | title)
   win list                       List all visible windows (topmost first)
   win activate <id|name>         Activate (focus+raise) a window by id or title
@@ -720,6 +744,12 @@ Usage: xctrl.sh <command> [args...]
                                  implies --no-view and needs ImageMagick.
                                  --grid overlays a coordinate grid labeled in screen
                                  coords (default step 200, auto-coarsens when dense).
+  observe --win <id> <out>       Capture one window and list its AT-SPI controls
+                                 Reports screenshot and tree separately; no focus change
+  zoom <out.png> --shot-id <id> <WxH+X+Y>
+                                 Crop the saved native image using preview coordinates;
+                                 returns a new shot ID with the original expiry and window
+                                 (requires a native-size main image and a new output file)
   act "<cmd> ; <cmd> ; ..."      Run several xctrl commands in one round-trip
                                  (steps: click/dclick/rclick/move/scroll/type/key/
                                  drag/sleep/pos/coord/win/clipboard/shot/waitfor/ui;
@@ -748,12 +778,23 @@ esac
 # Only pointer/keyboard/clipboard commands take the lock; read-only commands
 # (shot/pos/coord/ui tree/log/check) stay lock-free so a screenshot never
 # blocks behind a running macro.
+if [ "$cmd" = click ] && click_json_requested "$@"; then
+    exec 3>&1 1>&2
+    click_json=1
+fi
 if [ "${XCTRL_LOCKED:-0}" != "1" ] && [ "${XCTRL_NO_LOCK:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-    case "$cmd" in
-        move|click|dclick|rclick|drag|scroll|type|key|act)
+    case "$cmd:${1:-}" in
+        move:*|click:*|dclick:*|rclick:*|drag:*|scroll:*|type:*|key:*|act:*|ui:click)
             mkdir -p "$STATE_DIR" 2>/dev/null || true
-            export XCTRL_LOCKED=1
-            exec flock -w "${XCTRL_LOCK_WAIT:-60}" "$LOCK_FILE" "$SELF" "$cmd" "$@"
+            if [ "$click_json" -eq 1 ]; then
+                click_code=LOCK_FAILED
+                { exec 9>"$LOCK_FILE"; } || die "cannot open the input lock; no click sent"
+                flock -w "${XCTRL_LOCK_WAIT:-60}" 9 || die "cannot acquire the input lock; no click sent"
+                click_code=INVALID_ARGUMENT
+            else
+                export XCTRL_LOCKED=1
+                exec flock -w "${XCTRL_LOCK_WAIT:-60}" "$LOCK_FILE" "$SELF" "$cmd" "$@"
+            fi
             ;;
     esac
 fi
@@ -858,6 +899,7 @@ except Exception:
         expect_mode=""; expect_pattern=""; expect_timeout=3; timeout_set=0
         while [ $# -gt 0 ]; do
             case "$1" in
+                --json) shift ;;
                 --verify) verify=1; shift ;;
                 --view|--last) fromview=1; shift ;;
                 --shot-id) [ $# -ge 2 ] && [ -n "$2" ] || die "--shot-id needs a value"; shot_id="$2"; fromview=1; shift 2 ;;
@@ -873,6 +915,9 @@ except Exception:
         done
         [ ${#pargs[@]} -ge 2 ] && [ ${#pargs[@]} -le 3 ] || die "usage: click <x> <y> [button] (see --help for options)"
         x="${pargs[0]}"; y="${pargs[1]}"; btn="${pargs[2]:-1}"
+        if [ "$click_json" -eq 1 ] || [ "$verify" -eq 1 ]; then
+            [[ "$x" =~ ^-?[0-9]{1,9}$ && "$y" =~ ^-?[0-9]{1,9}$ ]] || die "click needs integer coordinates"
+        fi
         if [ -n "$expect_mode" ]; then
             [ "$verify" -eq 0 ] || die "use either --verify or an expected window condition"
             [[ "$expect_timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--timeout must be a number (0–60 seconds)"
@@ -884,27 +929,34 @@ except Exception:
             die "click --timeout requires --expect-win or --expect-win-gone"
         fi
         case "$btn" in 1|2|3) ;; *) die "button must be 1, 2 or 3" ;; esac
+        if [ -n "$expect_mode" ]; then verification=window; elif [ "$verify" -eq 1 ]; then verification=pixels; fi
         if [ "$fromview" -eq 1 ]; then
+            click_code=STALE_SHOT
             [ -f "$STATE_FILE" ] || die "--view: no previous shot recorded (run shot first)"
             state_load
             _age=$(( $(date +%s) - ${XCTRL_TS:-0} ))
             if [ -n "$shot_id" ]; then
                 [ "$shot_id" = "${XCTRL_SHOT_ID:-}" ] || die "--shot-id: screenshot was replaced or is unknown; take a fresh shot"
-                [ "$_age" -le 300 ] && [ -s "${XCTRL_VIEW:-$XCTRL_OUT}" ] || die "--shot-id: screenshot is stale or missing"
+                [ "$_age" -ge 0 ] && [ "$_age" -le 300 ] && [ -s "${XCTRL_VIEW:-$XCTRL_OUT}" ] \
+                    || die "--shot-id: screenshot is stale or missing"
                 [[ "${XCTRL_IMAGE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ && "${XCTRL_SOURCE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] \
                     || die "--shot-id: screenshot geometry unavailable; take a fresh shot"
                 local_size="$XCTRL_IMAGE_SIZE"; source_size="$XCTRL_SOURCE_SIZE"
-                is_uint "$x" && is_uint "$y" || die "--shot-id: expected non-negative image coordinates"
+                is_uint "$x" && is_uint "$y" || { click_code=INVALID_ARGUMENT; die "--shot-id: expected non-negative image coordinates"; }
+                click_code=OUTSIDE_IMAGE
                 read -r x y < <(awk -v x="$x" -v y="$y" -v iw="${local_size%x*}" -v ih="${local_size#*x}" \
                     -v sw="${source_size%x*}" -v sh="${source_size#*x}" -v ox="$XCTRL_OFF_X" -v oy="$XCTRL_OFF_Y" \
                     'BEGIN {if (x>=iw || y>=ih) exit 1; printf "%d %d\n", ox+x*sw/iw, oy+y*sh/ih}') \
                     || die "--shot-id: coordinates are outside the screenshot"
+                click_code=STALE_SHOT
                 current_screen=$(screen_geometry)
                 [ -n "$current_screen" ] && [ "$current_screen" = "${XCTRL_SCREEN_SIZE:-}" ] \
                     || die "--shot-id: screen geometry changed; take a fresh shot"
+                click_code=OUTSIDE_SCREEN
                 [ "$x" -ge 0 ] && [ "$y" -ge 0 ] && [ "$x" -lt "${current_screen%x*}" ] && [ "$y" -lt "${current_screen#*x}" ] \
                     || die "--shot-id: target is outside the screen"
                 if [ -n "${XCTRL_SHOT_WINDOW:-}" ]; then
+                    click_code=TARGET_CHANGED
                     live_geom=$(xdotool getwindowgeometry --shell "$XCTRL_SHOT_WINDOW" 2>/dev/null) \
                         && [ -n "$live_geom" ] && [ "$live_geom" = "${XCTRL_WINDOW_GEOM:-}" ] \
                         || die "--shot-id: target window moved, resized or closed; take a fresh shot"
@@ -924,14 +976,23 @@ except Exception:
                 echo "view ($cvx,$cvy) @${XCTRL_VIEW_SCALE} -> screen ($x,$y)"
             fi
         fi
+        if [ "$click_json" -eq 1 ] || [ "$verify" -eq 1 ]; then
+            # Normalize decimal screen coordinates before any Bash arithmetic (08 is not octal).
+            click_code=INVALID_ARGUMENT
+            read -r x y < <(awk -v x="$x" -v y="$y" 'BEGIN {printf "%d %d\n", x,y}') \
+                || die "click needs integer screen coordinates"
+        fi
         if [ "$dryrun" -eq 1 ]; then
+            click_code=DRY_RUN
             echo "dry-run: would click ($x,$y) button $btn — nothing moved, nothing clicked"
             exit 0
         fi
         require_x11
+        click_code=POINTER_MOVE_FAILED
         warp "$x" "$y" || die "mousemove failed at ($x,$y)"
         before_windows=""
         if [ -n "$expect_mode" ]; then
+            click_code=EXPECT_PREFLIGHT_FAILED
             before_windows=$(visible_windows "$expect_pattern") || die "cannot query initial window state; no click sent"
             if [ "$expect_mode" = gone ] && [ -z "$before_windows" ]; then
                 die "no visible window matches '$expect_pattern' before click; no click sent"
@@ -940,8 +1001,10 @@ except Exception:
         if [ "$verify" -eq 1 ]; then
             # Only capture a small region around the click point: full-screen
             # 4K captures twice would make --verify take >15s.
+            click_code=BASELINE_FAILED
             sg=$(screen_geometry); sw=${sg%x*}; sh=${sg#*x}
-            rw=240; rh=240
+            [[ "$sg" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] || die "verify: screen geometry unavailable"
+            rw=$(( sw < 240 ? sw : 240 )); rh=$(( sh < 240 ? sh : 240 ))
             rx=$(( x - rw / 2 )); ry=$(( y - rh / 2 ))
             [ "$rx" -lt 0 ] && rx=0
             [ "$ry" -lt 0 ] && ry=0
@@ -951,29 +1014,42 @@ except Exception:
             [ "$ry" -lt 0 ] && ry=0
             # Baseline after hover, before the click. Pixel diffs remain advisory.
             sleep 0.15
-            bf=$(mktemp /tmp/xctrl_vfy_b_XXXXXX.png)
+            bf=$(mktemp "${TMPDIR:-/tmp}/xctrl_vfy_b_XXXXXX.png") || die "verify: cannot create baseline file"
             grab_region "$bf" "$rw" "$rh" "$rx" "$ry" \
                 || { rm -f "$bf"; die "verify: before-capture failed"; }
         fi
         # Recheck after the hover/baseline, immediately before injecting the click.
         if [ -n "$shot_id" ] && [ -n "${XCTRL_SHOT_WINDOW:-}" ]; then
+            click_code=TARGET_CHANGED
             live_geom=$(xdotool getwindowgeometry --shell "$XCTRL_SHOT_WINDOW" 2>/dev/null) \
                 && [ "$live_geom" = "$XCTRL_WINDOW_GEOM" ] && pointer_hits_window "$XCTRL_SHOT_WINDOW" "$x" "$y" \
                 || { [ "$verify" -eq 0 ] || rm -f "$bf"; die "--shot-id: target window changed or is not under the pointer; no click sent"; }
         fi
-        xdotool click --delay 60 "$btn" || { [ "$verify" -eq 0 ] || rm -f "$bf"; die "click failed at ($x,$y)"; }
+        click_code=DISPATCH_UNKNOWN; action_sent=null
+        xdotool click --delay 60 "$btn" || { [ "$verify" -eq 0 ] || rm -f "$bf"; die "click command failed at ($x,$y); delivery is unknown"; }
+        action_sent=true; click_code=SENT
         if [ -n "$expect_mode" ]; then
-            wait_click_window "$expect_mode" "$expect_pattern" "$before_windows" "$(( $(date +%s%3N) + wait_ms ))" \
-                || die "click was sent, but expected window condition was not observed for '$expect_pattern'; inspect before retrying"
+            wait_rc=0
+            wait_click_window "$expect_mode" "$expect_pattern" "$before_windows" "$(( $(date +%s%3N) + wait_ms ))" || wait_rc=$?
+            case "$wait_rc" in
+                0) verified=true; click_code=WINDOW_CONDITION_MET ;;
+                1) verified=false; click_code=EXPECT_TIMEOUT
+                   die "click was sent, but expected window condition was not observed for '$expect_pattern'; inspect before retrying" ;;
+                *) click_code=EXPECT_QUERY_FAILED
+                   die "click was sent, but the expected window condition could not be queried for '$expect_pattern'; inspect before retrying" ;;
+            esac
         elif [ "$verify" -eq 1 ]; then
+            click_code=AFTER_CAPTURE_FAILED
             pause 0.5
-            af=$(mktemp /tmp/xctrl_vfy_a_XXXXXX.png)
+            af=$(mktemp "${TMPDIR:-/tmp}/xctrl_vfy_a_XXXXXX.png") || { rm -f "$bf"; die "click was sent, but verify: cannot create after-capture file"; }
             grab_region "$af" "$rw" "$rh" "$rx" "$ry" \
-                || { rm -f "$bf" "$af"; die "verify: after-capture failed"; }
+                || { rm -f "$bf" "$af"; die "click was sent, but verify: after-capture failed"; }
             if [ -z "$IM_MODE" ]; then
                 if ff_differs "$bf" "$af"; then
+                    verified=true; click_code=PIXELS_CHANGED
                     echo "verify: ok — pixels changed near ($x,$y) (byte-level diff; ImageMagick absent)"
                 else
+                    verified=false; click_code=NO_PIXEL_CHANGE
                     echo "WARN verify: NO pixel change near ($x,$y) — click may have missed; re-screenshot to confirm" >&2
                 fi
                 rm -f "$bf" "$af"
@@ -986,11 +1062,14 @@ except Exception:
                     ae_num=$(awk -v v="$raw" 'BEGIN { printf "%d", v + 0 }')
                     case "$ae_num" in
                         0)
+                            verified=false; click_code=NO_PIXEL_CHANGE
                             echo "WARN verify: NO pixel change near ($x,$y) — click may have missed; re-screenshot to confirm" >&2 ;;
                         *)
+                            verified=true; click_code=PIXELS_CHANGED
                             echo "verify: ok — $ae_num px changed near ($x,$y)" ;;
                     esac
                 else
+                    click_code=PIXEL_COMPARE_UNKNOWN
                     echo "verify: inconclusive near ($x,$y) (compare: $ae) — take a screenshot to confirm"
                 fi
             fi
@@ -1238,19 +1317,24 @@ except Exception:
         [ -f "$uidump" ] || die "uidump.py not found next to xctrl.sh"
         need_tool /usr/bin/python3
         # --win accepts an X11 id; AT-SPI only knows titles, so translate first
+        ui_wid=""; win_seen=0
         uargs=()
         while [ $# -gt 0 ]; do
             case "$1" in
                 --win)
                     [ $# -ge 2 ] || die "--win needs a value"
+                    [ "$win_seen" -eq 0 ] || die "ui: specify --win only once"
+                    win_seen=1
                     wv="$2"
                     case "$wv" in
                         ''|*[!0-9]*) : ;;
-                        *) need_tool xdotool
+                        *) ui_wid="$wv"; need_tool xdotool
                            wv=$(xdotool getwindowname "$wv" 2>/dev/null || true)
                            [ -n "$wv" ] || die "ui: window id '$2' has no title" ;;
                     esac
                     uargs+=(--win "$wv"); shift 2 ;;
+                --window-pid) die "ui: use --win with the window ID" ;;
+                --) uargs+=("$@"); break ;;
                 *) uargs+=("$1"); shift ;;
             esac
         done
@@ -1263,27 +1347,29 @@ except Exception:
                 exec /usr/bin/python3 "$uidump" find "${uargs[@]}"
                 ;;
             click)
-                [ ${#uargs[@]} -ge 1 ] || die "usage: ui click <name-substring> [--app s] [--win s]"
+                [ ${#uargs[@]} -ge 1 ] || die "usage: ui click <name> [--exact] [--unique] [--app s] [--win s]"
                 require_x11
-                found=$(/usr/bin/python3 "$uidump" find "${uargs[@]}" 2>&1) || true
-                first=$(printf '%s\n' "$found" | grep -m1 'center=(-\{0,1\}[0-9]') || true
-                if [ -n "$first" ]; then
-                    cx=$(printf '%s' "$first" | sed -n 's/.*center=(\(-\{0,1\}[0-9]*\),\(-\{0,1\}[0-9]*\)).*/\1/p')
-                    cy=$(printf '%s' "$first" | sed -n 's/.*center=(\(-\{0,1\}[0-9]*\),\(-\{0,1\}[0-9]*\)).*/\2/p')
-                    [ -n "$cx" ] && [ -n "$cy" ] || die "ui click: cannot parse center from: $first"
-                    echo "ui click: '$1' -> ($cx,$cy) $first"
-                    warp "$cx" "$cy" || die "mousemove failed at ($cx,$cy)"
-                    xdotool click --delay 60 1 || die "click failed at ($cx,$cy)"
-                    sleep 0.3
-                elif printf '%s\n' "$found" | grep -q 'no AT-SPI frame title'; then
-                    fmsg=$(printf '%s\n' "$found" | grep -m1 'ERROR:')
-                    die "ui click: ${fmsg#ERROR: }"
-                elif printf '%s\n' "$found" | grep -q 'center=none'; then
-                    names=$(printf '%s\n' "$found" | head -3 | tr '\n' ' ' | cut -c1-200)
-                    die "ui click: matched '$1' but the app reports no trustworthy geometry (Qt/DDE limitation). Locate visually instead: shot --grid + click by coordinate. Matches: $names"
-                else
-                    die "ui click: no accessible element matching '$1' (see: ui find)"
+                if [ -n "$ui_wid" ]; then
+                    ui_pid=$(xdotool getwindowpid "$ui_wid" 2>/dev/null) && is_uint "$ui_pid" \
+                        || die "ui click: window PID unavailable; use a window screenshot instead"
+                    ui_geom=$(xdotool getwindowgeometry --shell "$ui_wid" 2>/dev/null) \
+                        || die "ui click: target window disappeared"
+                    uargs=(--window-pid "$ui_pid" "${uargs[@]}")
                 fi
+                center=$(/usr/bin/python3 "$uidump" pick "${uargs[@]}") || exit $?
+                [[ "$center" =~ ^-?[0-9]+\ -?[0-9]+$ ]] || die "ui click: no valid center; no click sent"
+                read -r cx cy <<<"$center"
+                warp "$cx" "$cy" || die "mousemove failed at ($cx,$cy)"
+                if [ -n "$ui_wid" ]; then
+                    [ "$(xdotool getwindowgeometry --shell "$ui_wid" 2>/dev/null)" = "$ui_geom" ] \
+                        && [ "$(xdotool getwindowname "$ui_wid" 2>/dev/null)" = "$wv" ] \
+                        && [ "$(xdotool getwindowpid "$ui_wid" 2>/dev/null)" = "$ui_pid" ] \
+                        && pointer_hits_window "$ui_wid" "$cx" "$cy" \
+                        || die "ui click: target window changed or is not under the pointer; no click sent"
+                fi
+                echo "ui click: screen ($cx,$cy)"
+                xdotool click --delay 60 1 || die "click command failed at ($cx,$cy); delivery is unknown"
+                pause 0.3
                 ;;
             *) die "usage: ui tree | ui find <text> | ui click <text>" ;;
         esac
@@ -1331,6 +1417,32 @@ except Exception:
                 ;;
             *) die "usage: win search|activate|geom ..." ;;
         esac
+        ;;
+
+    observe)
+        [ "$#" -eq 3 ] && [ "$1" = --win ] && [[ "$2" =~ ^[1-9][0-9]{0,9}$ ]] \
+            || die "usage: observe --win <numeric X11 id> <out>"
+        require_x11
+        wid="$2"; out="$3"
+        geom=$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null) \
+            || die "observe: target window not found"
+        title=$(xdotool getwindowname "$wid" 2>/dev/null) || title=""
+        pid=$(xdotool getwindowpid "$wid" 2>/dev/null) || pid=""
+        printf 'window: %s  title: %q\n' "$wid" "$title"
+        shot_rc=0; tree_rc=1
+        "$SELF" shot "$out" --win "$wid" || shot_rc=$?
+        if [ "$shot_rc" -eq 0 ]; then echo 'screenshot: ok'; else echo 'screenshot: unavailable'; fi
+        if [ -n "$title" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ -x /usr/bin/python3 ]; then
+            if controls=$(timeout 5 /usr/bin/python3 "$SKILL_DIR/scripts/uidump.py" observe "$pid" "$title") \
+                    && [ "$(xdotool getwindowgeometry --shell "$wid" 2>/dev/null)" = "$geom" ] \
+                    && [ "$(xdotool getwindowname "$wid" 2>/dev/null)" = "$title" ] \
+                    && [ "$(xdotool getwindowpid "$wid" 2>/dev/null)" = "$pid" ]; then
+                printf 'tree: ok\n%s\n' "$controls"
+                tree_rc=0
+            fi
+        fi
+        [ "$tree_rc" -eq 0 ] || echo 'tree: unavailable (no unique AT-SPI frame, query failed, or window changed)'
+        [ "$shot_rc" -eq 0 ] || [ "$tree_rc" -eq 0 ] || exit "$shot_rc"
         ;;
 
     shot)
@@ -1814,6 +1926,60 @@ except Exception:
         if awk -v s="$scale" 'BEGIN { exit !(s > 1.001) }'; then
             echo "hint: native coords need *scale; prefer click --view <x> <y> on the view image, or $0 coord --view <x> <y>"
         fi
+        ;;
+
+    zoom)
+        [ "$#" -eq 4 ] && [[ "$1" = *.png && "$2" = --shot-id ]] \
+            || die "usage: zoom <out.png> --shot-id <id> <WxH+X+Y> (coordinates in the last preview)"
+        out="$1"; source_id="$3"; region="$4"
+        [[ "$out" = /* ]] || out="./$out"
+        if ! [[ "$region" =~ ^([1-9][0-9]{0,8})x([1-9][0-9]{0,8})\+([0-9]{1,9})\+([0-9]{1,9})$ ]]; then
+            die "zoom: region must be WxH+X+Y with non-negative offsets"
+        fi
+        zw=${BASH_REMATCH[1]}; zh=${BASH_REMATCH[2]}; zx=${BASH_REMATCH[3]}; zy=${BASH_REMATCH[4]}
+        [ -f "$STATE_FILE" ] || die "zoom: no previous shot; take a fresh shot"
+        state_load
+        shot_age=$(( $(date +%s) - ${XCTRL_TS:-0} ))
+        [ -n "$source_id" ] && [ "$source_id" = "${XCTRL_SHOT_ID:-}" ] \
+            && [ "$shot_age" -ge 0 ] && [ "$shot_age" -le 300 ] && [ -s "${XCTRL_VIEW:-$XCTRL_OUT}" ] \
+            || die "zoom: screenshot is stale, missing or replaced; take a fresh shot"
+        [[ "${XCTRL_IMAGE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ && "${XCTRL_SOURCE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] \
+            || die "zoom: screenshot geometry unavailable"
+        main="$XCTRL_OUT"; [[ "$main" = /* ]] || main="./$main"
+        [ -s "$main" ] && [ "$(img_size "$main")" = "$XCTRL_SOURCE_SIZE" ] \
+            || die "zoom: saved main image is not native size; take a shot without --max-width"
+        # Floor the near edges and ceil the far edges so the whole view region is included.
+        read -r zx zy zw zh < <(awk -v x="$zx" -v y="$zy" -v w="$zw" -v h="$zh" \
+            -v iw="${XCTRL_IMAGE_SIZE%x*}" -v ih="${XCTRL_IMAGE_SIZE#*x}" \
+            -v sw="${XCTRL_SOURCE_SIZE%x*}" -v sh="${XCTRL_SOURCE_SIZE#*x}" '
+            BEGIN {
+                if (x+w>iw || y+h>ih) exit 1
+                left=int(x*sw/iw); top=int(y*sh/ih)
+                right=int(((x+w)*sw+iw-1)/iw); bottom=int(((y+h)*sh+ih-1)/ih)
+                printf "%d %d %d %d\n", left, top, right-left, bottom-top
+            }') || die "zoom: region is outside the screenshot"
+        [ ! -e "$out" ] && [ ! -L "$out" ] || die "zoom: output already exists; choose a new path"
+        need_tool timeout
+        temp_zoom=$(mktemp -d -- "$(dirname -- "$out")/.xctrl-zoom.XXXXXX") || die "zoom: cannot create temporary output"
+        if [ -n "$IM_MODE" ]; then
+            convert_cmd=convert; [ "$IM_MODE" != im7 ] || convert_cmd=magick
+            timeout 20 "$convert_cmd" "$main" +repage -crop "${zw}x${zh}+${zx}+${zy}" +repage "$temp_zoom/crop.png"
+        else
+            timeout 20 ffmpeg -loglevel error -nostdin -i "$main" \
+                -vf "crop=${zw}:${zh}:${zx}:${zy}:exact=1" -frames:v 1 -threads 1 "$temp_zoom/crop.png"
+        fi
+        crop_rc=$?
+        if [ "$crop_rc" -ne 0 ] || [ "$(img_size "$temp_zoom/crop.png")" != "${zw}x${zh}" ] \
+                || ! ln -T -- "$temp_zoom/crop.png" "$out"; then
+            rm -rf -- "$temp_zoom"
+            die "zoom: could not save crop"
+        fi
+        rm -rf -- "$temp_zoom"
+        zoom_id="${START_MS}-$$-${RANDOM}"
+        state_write "$out" 1.000 "$(( XCTRL_OFF_X + zx ))" "$(( XCTRL_OFF_Y + zy ))" "$out" 1.000 \
+            "$zoom_id" "${zw}x${zh}" "${zw}x${zh}" "$XCTRL_SCREEN_SIZE" "${XCTRL_SHOT_WINDOW:-}" \
+            "${XCTRL_WINDOW_GEOM:-}" "$XCTRL_TS" || die "zoom: crop saved but could not bind its coordinates"
+        printf 'open: %s\nimage: %sx%s\nshot-id: %s\n' "$out" "$zw" "$zh" "$zoom_id"
         ;;
 
     coord)
