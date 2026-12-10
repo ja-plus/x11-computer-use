@@ -42,7 +42,7 @@
 #                                  Stops at first failure; ';' inside quoted
 #                                  text is not supported.
 #   type [--clipboard|--no-clipboard] [--paste-key <combo>] <text>
-#                                  Type text; CJK/emoji auto-use clipboard
+#                                  Paste by default; keystrokes handle Fcitx/IBus
 #   key <combo>                    Send key combo, e.g. "ctrl+c" "alt+F4" "Return"
 #   clipboard get|set [text]       Read/write the X CLIPBOARD selection
 #                                  (set without text reads stdin)
@@ -468,8 +468,115 @@ is_uint() {
     esac
 }
 
+# Match the current single XKB layout and variant, never assume US. If more
+# than one engine matches (or XKB has multiple groups), require an override.
+ibus_direct_engine() {
+    local chosen="${XCTRL_IBUS_DIRECT_ENGINE:-}" engines xkb key value layout="" variant=""
+    engines=$(LC_ALL=C timeout 1 ibus list-engine 2>/dev/null) || return 1
+    if [ -n "$chosen" ]; then
+        case "$chosen" in xkb:*) ;; *) return 1 ;; esac
+        awk -v engine="$chosen" '$1 == engine {print $1; found=1; exit} END {if (!found) exit 1}' <<<"$engines"
+        return $?
+    fi
+
+    xkb=$(LC_ALL=C timeout 1 setxkbmap -query 2>/dev/null) || return 1
+    while read -r key value; do
+        case "$key" in
+            layout:) layout="$value" ;;
+            variant:) variant="$value" ;;
+        esac
+    done <<<"$xkb"
+    [[ "$layout" =~ ^[a-zA-Z0-9_-]+$ && "$variant" =~ ^[a-zA-Z0-9_-]*$ ]] || return 1
+    awk -v prefix="xkb:$layout:$variant:" 'index($1,prefix)==1 && !seen[$1]++ { engine=$1; count++ }
+        END {if (count==1) print engine; else exit 1}' <<<"$engines"
+}
+
+# Only the keystroke path touches the IME. Scope cleanup traps to this subshell
+# so the outer action journal and locking behavior stay unchanged.
+type_keystrokes() (
+    local remote="" candidate state sent=0 restore_state direct_engine
+    local candidates=(fcitx5-remote fcitx-remote ibus)
+    if [ "${XMODIFIERS:-}" = '@im=ibus' ]; then
+        candidates=(ibus fcitx5-remote fcitx-remote)
+    fi
+
+    ime_state() {
+        if [ "$1" = ibus ]; then LC_ALL=C timeout 1 ibus engine 2>/dev/null
+        else timeout 1 "$1" 2>/dev/null; fi
+    }
+    set_ime_state() {
+        if [ "$remote" = ibus ]; then
+            timeout 1 ibus engine "$1" >/dev/null 2>&1
+        elif [ "$1" = 2 ]; then
+            timeout 1 "$remote" -o >/dev/null 2>&1
+        else
+            timeout 1 "$remote" -c >/dev/null 2>&1
+        fi
+    }
+    wait_ime_state() {
+        local wanted="$1" observed attempt
+        for attempt in 1 2 3 4 5; do
+            observed=$(ime_state "$remote") || return 1
+            [ "$observed" = "$wanted" ] && return 0
+            sleep 0.05
+        done
+        return 1
+    }
+
+    restore_ime() {
+        local rc=$?
+        trap - EXIT
+        # Give the application time to process the last queued X11 key events.
+        if [ "$sent" = 1 ]; then sleep 0.15; fi
+        if [ "$(ime_state "$remote")" != "$restore_state" ]; then
+            if ! set_ime_state "$restore_state" || ! wait_ime_state "$restore_state"; then
+                echo "WARN: could not restore $remote to '$restore_state'; check your input method state." >&2
+            fi
+        fi
+        exit "$rc"
+    }
+
+    for candidate in "${candidates[@]}"; do
+        command -v "$candidate" >/dev/null 2>&1 || continue
+        state=$(ime_state "$candidate") || continue
+        if [ "$candidate" = ibus ]; then
+            [[ "$state" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:+-]*$ ]] || continue
+        else
+            case "$state" in 1|2) ;; *) continue ;; esac
+        fi
+        remote="$candidate"
+        break
+    done
+
+    direct_engine=""
+    if [ -z "$remote" ]; then
+        echo "WARN: no usable Fcitx/Fcitx5 or IBus state detected; keystrokes may be intercepted by the input method." >&2
+    elif [ "$remote" = ibus ]; then
+        case "$state" in
+            xkb:*) ;;  # Already a keyboard engine.
+            *) direct_engine=$(ibus_direct_engine) || die "no unambiguous IBus direct engine; set XCTRL_IBUS_DIRECT_ENGINE to an xkb: engine from 'ibus list-engine', or use clipboard paste" ;;
+        esac
+    elif [ "$state" = 2 ]; then
+        direct_engine=1
+    fi
+
+    if [ -n "$direct_engine" ]; then
+        restore_state="$state"
+        trap restore_ime EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        if ! set_ime_state "$direct_engine" || ! wait_ime_state "$direct_engine"; then
+            die "cannot confirm $remote switched to direct input; no keystrokes sent (switch manually or use clipboard paste)"
+        fi
+    fi
+
+    sent=1
+    xdotool type --delay 30 -- "$1" || die "typing failed (focused window? non-ASCII text is not always supported)"
+)
+
 # Paste text through the X clipboard, then restore the previous clipboard.
-# Needed for CJK/emoji, which xdotool type cannot reliably synthesize.
+# Pasting avoids IME candidate composition and supports Unicode text.
 paste_text() {
     ptext="$1"
     pastekey="${2:-ctrl+v}"
@@ -481,9 +588,9 @@ paste_text() {
         clipper="xsel"
     fi
     if [ -z "$clipper" ]; then
-        echo "WARN: xclip/xsel not found; non-ASCII text may be dropped by xdotool." >&2
-        xdotool type --delay 30 -- "$ptext" || die "typing failed"
-        return 0
+        echo "WARN: xclip/xsel not found; falling back to keystrokes. Non-ASCII text may be dropped. Install xclip or xsel to enable pasting." >&2
+        type_keystrokes "$ptext"
+        return $?
     fi
 
     oldfile=$(mktemp)
@@ -536,7 +643,7 @@ Usage: xctrl.sh <command> [args...]
   drag <x1> <y1> <x2> <y2>       Press at (x1,y1), move, release at (x2,y2)
   scroll <x> <y> <clicks>        Move + wheel scroll (positive=down, negative=up)
   type [--clipboard|--no-clipboard] [--paste-key <combo>] <text>
-                                 Type text; CJK/emoji auto-use clipboard
+                                 Paste by default; keystrokes handle Fcitx/IBus
   key <combo>                    Send key combo, e.g. "ctrl+c" "alt+F4" "Return"
   clipboard get|set [text]       Read/write the X CLIPBOARD selection
   waitfor win <title> [--timeout <sec>]
@@ -580,6 +687,7 @@ Usage: xctrl.sh <command> [args...]
   state                          Show the last shot's geometry and its age
   log [-n <count>] | log path    Recent action journal (JSONL, with exit codes)
 Env: XCTRL_FAST=1                Shrink post-action pauses to 0.05s
+     XCTRL_IBUS_DIRECT_ENGINE    Optional xkb: engine for IBus keystrokes
 EOF
 }
 
@@ -957,7 +1065,7 @@ except Exception:
         ;;
 
     type)
-        use_clip="auto"; paste_key="ctrl+v"
+        use_clip=1; paste_key="ctrl+v"
         while [ $# -gt 0 ]; do
             case "$1" in
                 --clipboard) use_clip=1; shift ;;
@@ -970,20 +1078,13 @@ except Exception:
                 *) break ;;
             esac
         done
-        [ $# -ge 1 ] || die "usage: type [--clipboard] [--paste-key <combo>] <text>"
+        [ $# -ge 1 ] || die "usage: type [--clipboard|--no-clipboard] [--paste-key <combo>] <text>"
         text="$1"
         require_x11
-        if [ "$use_clip" = "auto" ]; then
-            if printf '%s' "$text" | LC_ALL=C grep -q '[^ -~]'; then
-                use_clip=1
-            else
-                use_clip=0
-            fi
-        fi
         if [ "$use_clip" = "1" ]; then
             paste_text "$text" "$paste_key"
         else
-            xdotool type --delay 30 -- "$text" || die "typing failed (focused window? non-ASCII text is not always supported)"
+            type_keystrokes "$text"
         fi
         ;;
 

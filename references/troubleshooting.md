@@ -43,7 +43,7 @@ X11 允许负坐标（屏幕在主屏左侧/上方）。`--crop` 的 `+X+Y` 也�
 
 ### 文本输入失败或乱码
 
-`type` 检测到中文/emoji 会自动改走剪贴板（`xclip` 或 `xsel`），粘贴后再恢复原剪贴板：
+`type` 默认通过剪贴板（`xclip` 或 `xsel`）粘贴中英文，避免逐键输入被输入法截获；粘贴后尝试恢复原剪贴板文本：
 
 ```bash
 $S type "中文文本"
@@ -51,8 +51,9 @@ $S type "中文文本"
 ```
 
 - 终端里 `Ctrl+V` 往往不是粘贴，通常是 `Ctrl+Shift+V`：`$S type --paste-key ctrl+shift+v "文本"`。
-- 想强制用 xdotool 逐字符输入：`$S type --no-clipboard "text"`。
-- 没有 `xclip`/`xsel` 时会退回 `xdotool type`，中文可能丢失；`sudo apt install xclip` 即可。
+- 要逐字符发送真实按键：`$S type --no-clipboard "hello"`。如果检测到 Fcitx/Fcitx5 已激活，脚本会先停用它，确认后才发送按键，最后尝试恢复原来的激活状态。已经是直输时不会切换。此操作不保证保留正在编辑的候选词。
+- 对 IBus，脚本会临时切到与当前 XKB 布局和变体唯一匹配的 `xkb:` 引擎，再恢复原引擎。已是 `xkb:` 引擎时不会切换。如果不能自动匹配（例如使用多个布局或没装 `setxkbmap`），请从 `ibus list-engine` 选出符合你键盘布局的 `xkb:` 引擎，并通过 `XCTRL_IBUS_DIRECT_ENGINE=<引擎名>` 指定。不能确认切换成功时不会发键。
+- 缺少 `xclip` 和 `xsel` 时，会警告并回退到同一条逐键路径。无法识别输入法时，按键仍可能被截获；请手动切到直输，或装上剪贴板工具使用默认粘贴。非 ASCII 字符仍建议使用粘贴。
 - 如果目标窗口不支持粘贴，改用 `--no-clipboard`，或先确认焦点窗口。
 - 剪贴板会被临时占用并在粘贴后恢复；如果原剪贴板是图片/文件，恢复后可能只剩文本表示。
 

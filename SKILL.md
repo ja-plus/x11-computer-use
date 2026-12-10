@@ -140,8 +140,9 @@ $S drag <x1> <y1> <x2> <y2>   # 拖拽
 $S scroll <x> <y> <clicks>    # 移动+滚轮；正数向下滚，负数向上滚
 $S act "click view 320 240 ; sleep 0.5 ; key Return"  # 宏：view 坐标，一条命令跑多步
 $S act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png --win 12345"  # 宏含感知步骤，一次往返闭环
-$S type "<text>"              # 向焦点窗口输入文本；非 ASCII 自动走剪贴板
+$S type "<text>"              # 向焦点窗口输入文本；中英文默认走剪贴板
 $S type --paste-key ctrl+shift+v "<text>"  # 终端里粘贴键通常是 ctrl+shift+v
+$S type --no-clipboard "hello" # 逐字发送按键；支持 Fcitx/Fcitx5 和 IBus 直输
 $S key ctrl+c                 # 按键组合（ctrl+c / Return / alt+F4 / super）
 $S clipboard get              # 读剪贴板文本（精确拿取 GUI 里的文本内容）
 $S clipboard set "<text>"     # 写剪贴板；省略参数时从 stdin 读
@@ -185,7 +186,8 @@ $S log -n 20                  # 最近 20 条动作日志（含退出码/耗时�
 - **pkexec/相对路径**：用 pkexec 提权时命令参数必须用绝对路径。
 - **键名**：xdotool 用 X keysym 名（Return、Escape、Tab、space、super 等），不是 "enter"。
 - **输入延迟**：脚本已内置 move→click 同步与 0.2–0.3s 间歇；对慢响应的窗口，动作后额外 `sleep` 再截屏。
-- **非 ASCII 文本**：`type` 检测到中文/emoji 会自动改用剪贴板并恢复原剪贴板；终端里粘贴键通常是 `ctrl+shift+v`，用 `--paste-key` 指定。
+- **文本输入**：`type` 默认通过剪贴板粘贴中英文，避免逐键输入被输入法截获，并尝试恢复原剪贴板文本。终端通常用 `--paste-key ctrl+shift+v`。没有 `xclip`/`xsel` 时会警告并回退逐键输入；也可用 `--no-clipboard` 显式选择逐键输入。
+- **逐键模式**：临时停用已激活的 Fcitx/Fcitx5，或把 IBus 切到匹配当前 XKB 布局及变体的直输引擎；结束后尝试恢复。不支持或无法识别的输入法仍可能截获按键。如果 IBus 无法唯一匹配布局，可用 `XCTRL_IBUS_DIRECT_ENGINE` 指定 `ibus list-engine` 中合适的 `xkb:` 引擎。已有候选词可能被清除，不要在用户正打字时使用。
 - **盲点复核**：不确定坐标时先 `shot --mark <x>,<y>`，截图上的红十字就是即将点击的位置；或用 `--grid` 直接按刻度读坐标。想验证换算链路又不想真的点，用 `click --view <x> <y> --dry-run`（只打印换算结果，不动鼠标）。
 - **`--verify` 的 WARN 不一定是点空**：只改变焦点/悬停态的点击不会产生像素变化；看到 WARN 先重新截屏确认，不要盲目重试。
 - **`clipboard get` 只返回文本**：剪贴板里是图片/文件时读不到内容。

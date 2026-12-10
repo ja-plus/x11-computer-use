@@ -13,7 +13,7 @@
 - **快照快**：检测到 ffmpeg 时走 x11grab，一次抓取同时产出原生图与 view（4K 全屏 0.40s，ImageMagick 回退 0.93s）
 - **坐标免手算**：`shot` 记录几何到 state 文件，`click --view` / `coord --view` 直接把 view 图坐标换算成屏幕坐标；`--dry-run` 只换算不动鼠标
 - **鼠标**：移动、单击、双击、右键、拖拽、滚轮（会占用用户的真实光标），支持按键编号
-- **键盘 / 剪贴板**：组合键、文本输入（中文/emoji 自动走剪贴板并恢复）、`clipboard get/set`
+- **键盘 / 剪贴板**：组合键、文本输入（中英文默认粘贴，避免被输入法截获）、`clipboard get/set`
 - **动作编排**：`act` 宏一次执行多步（宏内可直接写 `click view <x> <y>` 用 view 坐标，也支持 `shot`/`waitfor`/`ui` 感知步骤，一次往返完成「动作→等待→截图」）、`waitfor win/change` 条件等待、`click --verify` 点击像素验证、`XCTRL_FAST=1` 缩短动作间歇
 - **窗口**：按标题搜索、列出可见窗口、激活、查询几何
 - **并发与可观测**：`flock` 单飞（多个 agent 不会抢光标，只读命令不排队）+ JSONL 动作日志（`log`）
@@ -27,7 +27,9 @@
 - 截屏后端，**两者有其一即可**：
   - ImageMagick 6 或 7：`import`、`identify`（缩放与 `--mark` 需要 `convert`；IM7 用 `magick`，脚本自动识别）—— 功能最全
   - [`ffmpeg`](https://ffmpeg.org) 4.4+（x11grab）：既是快路径（全屏 0.40s vs `import` 0.93s），也是**没有 ImageMagick 时的完整兜底**（抓屏/缩放/区域比对都由它承担，只有 `--grid`/`--mark`/`--cursor` 不可用）
-- `xclip` 或 `xsel`（剪贴板读写、中文等非 ASCII 输入用；没有时 `type` 退回 `xdotool type`）
+- `xclip` 或 `xsel`（剪贴板读写及 `type` 默认粘贴用；缺失时警告并退回 `xdotool type`）
+- 可选：`fcitx5-remote` 或 `fcitx-remote`，用于 `type --no-clipboard`（含缺少剪贴板工具时的回退）临时停用已激活的 Fcitx 输入法，结束后尝试恢复
+- 可选：`ibus` 和 `setxkbmap`，用于 IBus 逐键直输：临时切到与当前 XKB 布局和变体匹配的键盘引擎，再恢复原引擎；也可用 `XCTRL_IBUS_DIRECT_ENGINE` 指定已安装的 `xkb:` 引擎
 - 可选：`at-spi2-core` + 系统 `/usr/bin/python3` 的 `gi` 绑定（仅 `ui tree/find/click` 需要；缺失时其余命令不受影响）
 
 ## 发行版兼容性
@@ -79,7 +81,7 @@ git clone https://github.com/ja-plus/x11-computer-use ~/.claude/skills/x11-compu
 ./scripts/xctrl.sh click 100 200         # 左键点击（屏幕坐标）
 ./scripts/xctrl.sh scroll 960 540 3      # 向下滚 3 格
 ./scripts/xctrl.sh key ctrl+c            # 组合键
-./scripts/xctrl.sh type "中文输入"        # 非 ASCII 自动用剪贴板
+./scripts/xctrl.sh type "hello 世界"      # 中英文默认走剪贴板
 ./scripts/xctrl.sh act "click view 320 240 ; sleep 0.3 ; key Return"  # 多步宏（view 坐标）
 ./scripts/xctrl.sh act "click view 320 240 ; waitfor change 960 540 ; shot /tmp/a.png"  # 动作+等待+截图一次往返
 ./scripts/xctrl.sh shot /tmp/b.png --win 12345 --since /tmp/a.png  # 增量：只看变化区域
@@ -199,7 +201,7 @@ x11-computer-use/
 
 - 默认按坐标操作；`ui` 提供 AT-SPI 语义，但需要 `at-spi2-core`，且 Qt/DDE 应用常报 0x0/局部坐标，此时只能当控件清单用，仍要截图定位
 - 仅 X11；Wayland 原生窗口不可控
-- 非 ASCII 输入依赖 `xclip`/`xsel` 和焦点窗口；终端里粘贴键通常是 `ctrl+shift+v`（见 `references/troubleshooting.md`）
+- `type` 默认通过 `xclip`/`xsel` 粘贴到焦点窗口；终端通常需加 `--paste-key ctrl+shift+v`（见 `references/troubleshooting.md`）
 - 4K 屏上 `import -window` 常失败，脚本会自动回退成"按窗口矩形抓屏幕"（被遮挡的部分会透出来）；窗口在前台时没有差别
 - `--since` 需要 ImageMagick（纯 ffmpeg 兜底时不可用）；基线须与本次截取配置/尺寸一致
 - `ui --win` 匹配的是 AT-SPI frame 名：GTK/Chrome 与 X11 标题一致，Qt/DDE 桥常报对象名（如 `DMainWindow`），此时改用 `--app`；`--roles` 的角色名也以实际树为准（DDE 报 `button` 而非 `push button`）
