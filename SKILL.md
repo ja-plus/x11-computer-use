@@ -1,6 +1,6 @@
 ---
 name: x11-computer-use
-description: "X11 桌面鼠标键盘注入与截屏控制。通过 xdotool 控制指针移动/点击/拖拽/滚轮/键盘输入，通过 ImageMagick import 或 ffmpeg x11grab 截取全屏/窗口/区域/增量变化（--since）；默认产出 1280px view 预览并可用 click --view 直接按 view 坐标点击（免手算 scale），支持坐标网格复核（--grid）、指针十字（--cursor）、点击像素验证（--verify）、条件等待（waitfor）、含感知步骤的宏序列（act）、剪贴板读写、AT-SPI 语义控件树（ui tree/find/click，--app/--win/--roles 过滤）、flock 单飞调度与动作日志（log）、XCTRL_FAST 缩短动作间歇。当用户要求操作 GUI、点击界面元素、自动化桌面操作、截屏查看屏幕内容、移动鼠标、滚动页面、模拟键盘按键时使用；尤其适合只截某个窗口/区域、按控件名定位、从界面抠文本、等像素变化这类宿主内置 computer-use 做不到的操作。Trigger words: 控制鼠标、点击、点一下、拖拽、滚动、滚轮、模拟按键、输入文字到窗口、截屏、看屏幕、GUI automation, click, move mouse, scroll, screenshot, xdotool."
+description: "X11 桌面鼠标键盘注入、截屏与语义定位。通过 xdotool 控制鼠标和键盘，通过 ImageMagick 或 ffmpeg 截取全屏、窗口、区域或增量图，支持截图绑定点击、预期窗口等待、剪贴板和 AT-SPI 控件树。操作网页时优先用宿主浏览器工具读取可访问性树、按文本或 DOM 选择器定位、操作元素并验证状态，找不到元素再截图。适用于 GUI 自动化、网页表单、点按钮、读页面、输入文字、移动鼠标、拖拽、滚动、模拟按键、截图、browser automation、computer use、xdotool。"
 license: MIT
 compatibility: Linux X11 会话（Wayland 下仅对 XWayland 窗口生效）；需要 xdotool 与「截屏后端」任选其一——ImageMagick 6/7（import/identify 或 magick，功能最全）或 ffmpeg（4.4+，x11grab；无 ImageMagick 时自动降级，此时 --grid/--mark/--cursor 不可用）；剪贴板读写需 xclip 或 xsel；ui 子命令需 at-spi2-core（缺失时优雅报错）；已在 Deepin 25、3840×2160 实测。所有系统环境变量都有兜底默认值（DISPLAY 缺省 :0），无需预先 export。
 metadata:
@@ -14,9 +14,15 @@ metadata:
 
 下文 `<skill>` 指本 SKILL.md 所在的 skill 目录，所有相对路径都从该目录解析。
 
+## 网页优先用浏览器语义工具
+
+操作**网页内容**时，先走宿主提供的浏览器工具，不要先跑 `xctrl.sh check` 或截屏。确认目标标签页后，按角色、名称、文本或选择器定位元素，再用元素引用点击或填表；操作后检查预期的提示、字段值或 URL。重名时先用名称、角色和容器缩小范围，不默认选第一项。
+
+按需读 [浏览器工作流与工具速查](references/browser.md)。**浏览器优先，不是强制。** 浏览器工具即使可用，重新观察、换定位方式后仍反复失败或无法可靠验证结果，就主动用 `x11-computer-use` 尝试同一任务，不必等工具不可用。若前一步可能已生效，先通过 X11 观察，不要直接重做。地址栏、系统弹窗、未连接的浏览器也可走桌面流程；浏览器视口坐标不能直接传给 X11 的 `click`。
+
 ## 与内置 computer-use 的分工（先读这一节）
 
-本机同时存在宿主内置的 `computer-use`（MCP，Screenshot/Computer 两个工具、8 个动作）。两者**不是替代关系**，按场景选：
+宿主如果同时提供内置 `computer-use`，按场景选择；网页内容优先走上面的浏览器流程：
 
 | 你要做的事 | 用哪个 | 原因 |
 | :--- | :--- | :--- |
@@ -30,11 +36,11 @@ metadata:
 | 长链路批量操作 | **本 skill** `act` 宏 | 一次 round-trip 跑多步，还可带 `shot`/`waitfor`/`ui` 感知步骤 |
 | 循环里每轮只看变化部分 | **本 skill** `shot --since` | 增量裁剪，无变化直接报 `delta: none` |
 
-一句话：**闭环操作走内置版，需要"窗口级/语义级/条件等待"时切本 skill。** 切过来之后仍按本文件的工作流走，默认 view 图 + `click --view`，token 成本与内置版同一量级。
+一句话：**网页先用浏览器语义工具；效果不佳就切 X11，重新观察再决定下一步。**
 
 ## 前置检查
 
-首次使用前跑一次环境探测：
+首次走 **X11 桌面路径**前跑一次环境探测；只用宿主浏览器工具时跳过：
 
 ```bash
 <skill>/scripts/xctrl.sh check
@@ -77,13 +83,13 @@ metadata:
 
 - **未经用户明确要求，不主动移动指针、不点击、不截屏。**
 - **会占用真实鼠标**：`move`/`click`/`drag` 移动的就是用户当前光标，操作期间用户无法正常用鼠标；键盘输入进入当前焦点窗口。执行前先告知用户。
-- 点击前必须先截屏（或用 `win search` 拿窗口几何）确认目标坐标；纯坐标盲点不可靠。
+- 桌面坐标点击前先用截图确认位置；语义动作则先确认目标元素及其所属窗口或标签页。
 - **截完只看 view 图**（`<out>.view.jpg`），别无谓地打开原生 4K PNG；坐标一律用 `click --view` 喂回去，不要手工乘 scale。
 - 涉及删除、发送、支付等破坏性/外发性操作的点击，先向用户确认再执行。
-- 每次操作后用截屏验证结果，不要假设点击生效。
-- 脚本失败会返回非零并打印 `ERROR:`；看到错误不要重试同样的坐标，先重新截屏定位。
+- 每次操作后验证预期结果：网页优先检查元素、文本、URL 或字段状态，桌面按需检查窗口条件或截图。不要假设点击生效。
+- 脚本失败会返回非零并打印 `ERROR:`；先重新观察并定位，不要盲目重试同一个目标。
 
-## 标准工作流
+## X11 桌面工作流
 
 1. **先语义后图像**：有 AT-SPI 时先 `ui find "<按钮文字>" --win <id|标题>`（加 `--roles "button,entry"` 更省），拿到 `center=(x,y)` 就直接 `ui click`，全程不用截图；Qt/DDE 几何不可信或无控件树时才走视觉
 2. 视觉兜底时截屏：`shot /tmp/screen.png`（只关心某个应用就加 `--win <id|标题>`）。脚本默认同时写出 `/tmp/screen.view.jpg`（宽 1280）并在输出里给出 `view-scale`，**看图只打开这张 view 图**——原生 4K PNG 的视觉 token 是它的 3~4 倍
@@ -132,6 +138,7 @@ $S pos                        # 当前指针位置
 $S move <x> <y>               # 移动指针（不点击）
 $S click <x> <y> [button]     # 移动+点击；button 1=左 2=中 3=右
 $S click --view <x> <y>       # 坐标取自 view 图，自动换算后点击
+$S click --shot-id <id> <x> <y> --expect-win '^设置$' --timeout 2  # 绑定截图并等待新窗口
 $S click --view <x> <y> --dry-run  # 只打印换算结果，不动鼠标（验证坐标用）
 $S click <x> <y> --verify     # 点击并对比点击点周边像素；无变化输出 WARN
 $S dclick <x> <y>             # 双击
@@ -195,6 +202,7 @@ $S log -n 20                  # 最近 20 条动作日志（含退出码/耗时�
 - **`act` 宏不做 shell 引号解析**：步骤按空白切分，`type` 的文本不能带空格或引号（引号会被原样输入）；含空格/分号的文本请单独调用 `type`。宏内 `click view <x> <y>` 用上次截图的 view 坐标，其余步骤用屏幕坐标。宏里的步骤不会单独记 journal，只记 `act` 一条。
 - **`ui` 语义树需要 at-spi2-core**：未安装时报错并提示；`check` 会报告 `accessibility: ok/off`。GTK 应用可能还需 `GTK_MODULES=gail:atk-bridge`、Qt 应用需 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` 并重启应用才暴露控件树。
 - **DDE/Qt 应用的几何不可信（实测）**：Qt bridge 能给出控件名（`ui find` 有用），但窗口 frame 报 0x0、菜单项坐标是弹层局部值——`uidump` 会把这类元素标为 `center=none`，`ui click` 拒绝执行并提示回退。工作流：`ui find` 拿控件清单 → `shot --grid` 视觉定位 → 坐标点击。GTK/Electron 应用几何通常可信，`ui click` 可直接用。
+- **截图绑定与结果等待**：有 `shot-id` 时优先用 `click --shot-id <id>`；对明确的窗口结果用 `--expect-win` / `--expect-win-gone`。如果提示点击已发出但条件超时，先重新观察，不要连点重试。
 - **`--view` 的 `view-scale`**：view 图坐标 × view-scale + 偏移 = 屏幕坐标；`--crop`/`--win` 的偏移由脚本记录并自动加。
 - **只有 ffmpeg、没有 ImageMagick 时**：`shot` 全部变体照常（含 `--win`，用 x11grab 直接抓窗口 id），但 `--grid`/`--mark`/`--cursor` 会在抓屏前报错，`--verify`/`waitfor change` 只输出「变了/没变」而无像素计数。这是设计上的降级，不是故障。
 - **view 不放大**：窗口比 1280 窄时 view 保持原尺寸（`view-scale` = 1.000），别把 1280 当成固定宽度去反推。

@@ -4,7 +4,9 @@
 
 一个遵循 [Agent Skills 规范](https://agentskills.io) 的 X11 桌面控制 skill：用 `xdotool` 注入鼠标/键盘事件，用 ImageMagick `import` 截屏，可选通过 AT-SPI 读取语义控件树。适用于 Claude Code、Codex、Cursor、OpenCode 等支持 `SKILL.md` 的 agent。
 
-> **平台要求：仅适用于 X11 会话。** 不支持 Wayland 原生窗口；在 Wayland 会话中只能操作/截取 XWayland 应用，原生 Wayland 窗口既看不到也点不到。
+操作网页时，本 skill 优先用宿主浏览器工具定位元素、执行操作并验证页面状态。纯视觉内容用截图；遇到原生弹窗，或重新定位后浏览器工具仍不可靠时，可主动切到 X11。见[浏览器工作流](references/browser.md)。
+
+> **桌面路径仅支持 X11。** 在 Wayland 会话中，X11 工具只能操作和截取 XWayland 应用。
 >
 > **注意：鼠标操作会占用用户的真实鼠标/光标。** `move`、`click`、`dclick`、`rclick`、`drag` 会把系统指针移动到目标坐标，操作期间用户无法正常使用鼠标；本 skill 没有独立的“后台光标”。键盘输入同样会进入当前焦点窗口。
 
@@ -129,6 +131,17 @@ dry-run: would click (1920,1200) button 1 — nothing moved, nothing clicked
 
 需要手工换算时老接口仍然可用：`coord <x> <y> <scale> [off_x off_y]`。`--crop` / `--win` 的偏移由 state 记录，`coord --view` 会自动加上，拿到的是屏幕坐标。
 
+推荐把点击绑定到 `shot` 输出的 `shot-id`，坐标取自 `open:` 指向的图片（`--no-view` 时取主图）：
+
+```bash
+./scripts/xctrl.sh shot /tmp/settings.png --win 12345
+./scripts/xctrl.sh click --shot-id "$SHOT_ID" 240 160 --expect-win '^设置$' --timeout 2
+```
+
+将 `SHOT_ID` 替换为上一步返回的 ID。新截图替换坐标状态后，旧 ID 会被拒绝。绑定点击还会检查图内坐标、屏幕尺寸，以及 `--win` 目标是否移动、缩放或被遮挡；全屏和裁剪图不绑定窗口。`--dry-run` 可以检查换算和几何，不会移动指针或检查遮挡。
+
+`--expect-win` 等待新出现的可见窗口，`--expect-win-gone` 等待已有匹配窗口消失；都按窗口标题正则匹配，默认最多等 3 秒，条件满足即返回。超时表示**点击已发出、结果未确认**，不要直接重试。`--verify` 只检查附近的像素变化，基线在指针移动后、点击前采集，不能证明业务操作成功。
+
 点击前不确定坐标时，用 `--mark` 在截图上画红十字：
 
 ```bash
@@ -191,6 +204,8 @@ x11-computer-use/
 ```
 
 47 项检查：环境、截图/缩放/网格、默认 view 预览与 state、`click/coord --view` 换算、`--dry-run` 不动指针、小区域不重复生成 view、`act` 的 view 坐标与感知步骤、`--since` 增量/尺寸回退/state 隔离、`waitfor` 超时、剪贴板读写、锁不阻塞只读命令、`ui` 降级与 `--app/--win/--roles` 过滤等；**不移动鼠标、不点击、不按键**。会临时读写剪贴板（结束后还原），state/journal 走临时目录，不碰真实会话。
+
+`python3 scripts/test_click.py` 用模拟 X11 工具回归截图绑定、遮挡、窗口等待和像素验证，不接触真实桌面。
 
 ## 安全约定
 

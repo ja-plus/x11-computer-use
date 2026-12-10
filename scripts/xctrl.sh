@@ -22,7 +22,7 @@
 #   check                          Verify X11 session and required tools
 #   pos                            Print current pointer position
 #   move <x> <y>                   Move pointer (no click)
-#   click <x> <y> [button] [--verify] [--view]
+#   click <x> <y> [button] [--verify] [--view|--shot-id <id>]
 #                                  Move + click (button: 1=left 2=mid 3=right).
 #                                  --view converts coords measured on the last
 #                                  shot's view image before clicking.
@@ -163,17 +163,62 @@ state_load() {
 }
 
 state_write() {
-    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 1
     {
-        printf "XCTRL_OUT='%s'\n"        "$1"
-        printf "XCTRL_SCALE='%s'\n"      "$2"
-        printf "XCTRL_OFF_X='%s'\n"      "$3"
-        printf "XCTRL_OFF_Y='%s'\n"      "$4"
-        printf "XCTRL_VIEW='%s'\n"       "$5"
-        printf "XCTRL_VIEW_SCALE='%s'\n" "$6"
-        printf "XCTRL_TS='%s'\n"         "$(date +%s)"
-    } >"$STATE_FILE.tmp.$$" 2>/dev/null && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE"
+        printf 'XCTRL_OUT=%q\nXCTRL_SCALE=%q\nXCTRL_OFF_X=%q\nXCTRL_OFF_Y=%q\n' "$1" "$2" "$3" "$4"
+        printf 'XCTRL_VIEW=%q\nXCTRL_VIEW_SCALE=%q\nXCTRL_TS=%q\n' "$5" "$6" "$(date +%s)"
+        printf 'XCTRL_SHOT_ID=%q\nXCTRL_IMAGE_SIZE=%q\nXCTRL_SOURCE_SIZE=%q\nXCTRL_SCREEN_SIZE=%q\nXCTRL_SHOT_WINDOW=%q\nXCTRL_WINDOW_GEOM=%q\n' \
+            "$7" "$8" "$9" "${10}" "${11}" "${12}"
+    } >"$STATE_FILE.tmp.$$" && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE" || return 1
     return 0
+}
+
+# xdotool reports the window under the pointer; some apps expose a child
+# window instead of the client. Walk ancestors only when needed, fail closed.
+pointer_hits_window() {
+    local wanted="$1" hit parent depth location px py
+    location=$(xdotool getmouselocation --shell 2>/dev/null) || return 1
+    read -r px py hit < <(awk -F= '$1=="X" {x=$2} $1=="Y" {y=$2} $1=="WINDOW" {w=$2}
+        END {if (x!="" && y!="" && w!="") print x,y,w}' <<<"$location") || return 1
+    [ "$px" = "$2" ] && [ "$py" = "$3" ] || return 1
+    for ((depth=0; depth<32; depth++)); do
+        [[ "$hit" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || return 1
+        (( hit == wanted )) && return 0
+        parent=$(LC_ALL=C xwininfo -id "$hit" -tree 2>/dev/null | awk '/Parent window id:/ {print $4; exit}')
+        [ "$parent" != "$hit" ] && [ -n "$parent" ] || return 1
+        hit="$parent"
+    done
+    return 1
+}
+
+visible_windows() {
+    local result rc=0
+    result=$(LC_ALL=C timeout 1 xdotool search --onlyvisible --name -- "$1" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 1 ] && [ -z "$result" ] || return 1
+    elif ! [[ "$result" =~ ^[0-9]+($'\n'[0-9]+)*$ ]]; then
+        return 1
+    fi
+    printf '%s' "$result"
+}
+
+wait_click_window() {
+    local mode="$1" pattern="$2" before="$3" deadline="$4" current id
+    while :; do
+        current=$(visible_windows "$pattern") || return 1
+        if [ "$mode" = gone ]; then
+            if [ -z "$current" ]; then echo "expected: matching window disappeared"; return 0; fi
+        else
+            while IFS= read -r id; do
+                [ -n "$id" ] || continue
+                if [[ $'\n'"$before"$'\n' != *$'\n'"$id"$'\n'* ]]; then
+                    echo "expected: new window $id"; return 0
+                fi
+            done <<<"$current"
+        fi
+        [ "$(date +%s%3N)" -lt "$deadline" ] || return 1
+        sleep 0.05
+    done
 }
 
 # --- "you are missing X, here is the command" --------------------------
@@ -633,11 +678,11 @@ Usage: xctrl.sh <command> [args...]
   check                          Verify X11 session and required tools
   pos                            Print current pointer position
   move <x> <y>                   Move pointer (no click)
-  click <x> <y> [button] [--verify] [--view]
-                                 Move + click; --verify diffs screen around the
-                                 click point before/after and warns on no change;
-                                 --view treats (x,y) as coords on the last shot's
-                                 view image and converts them to screen coords
+  click <x> <y> [button] [--view|--shot-id <id>] [--dry-run]
+               [--verify | --expect-win <regex> | --expect-win-gone <regex>]
+               [--timeout <seconds>]
+                                 --shot-id binds image coordinates to a screenshot
+                                 --verify checks for a local pixel change
   dclick <x> <y>                 Move + double click
   rclick <x> <y>                 Move + right click
   drag <x1> <y1> <x2> <y2>       Press at (x1,y1), move, release at (x2,y2)
@@ -809,39 +854,89 @@ except Exception:
         ;;
 
     click)
-        pargs=(); verify=0; fromview=0; dryrun=0
+        pargs=(); verify=0; fromview=0; dryrun=0; shot_id=""
+        expect_mode=""; expect_pattern=""; expect_timeout=3; timeout_set=0
         while [ $# -gt 0 ]; do
             case "$1" in
                 --verify) verify=1; shift ;;
                 --view|--last) fromview=1; shift ;;
+                --shot-id) [ $# -ge 2 ] && [ -n "$2" ] || die "--shot-id needs a value"; shot_id="$2"; fromview=1; shift 2 ;;
+                --expect-win|--expect-win-gone)
+                    [ -z "$expect_mode" ] || die "specify only one expected window condition"
+                    [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a window title regex"
+                    expect_mode=new; [ "$1" != --expect-win-gone ] || expect_mode=gone
+                    expect_pattern="$2"; shift 2 ;;
+                --timeout) [ $# -ge 2 ] || die "--timeout needs a value"; expect_timeout="$2"; timeout_set=1; shift 2 ;;
                 --dry-run) dryrun=1; shift ;;
                 *) pargs+=("$1"); shift ;;
             esac
         done
-        [ ${#pargs[@]} -ge 2 ] || die "usage: click <x> <y> [button] [--verify] [--view] [--dry-run]"
+        [ ${#pargs[@]} -ge 2 ] && [ ${#pargs[@]} -le 3 ] || die "usage: click <x> <y> [button] (see --help for options)"
         x="${pargs[0]}"; y="${pargs[1]}"; btn="${pargs[2]:-1}"
+        if [ -n "$expect_mode" ]; then
+            [ "$verify" -eq 0 ] || die "use either --verify or an expected window condition"
+            [[ "$expect_timeout" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "--timeout must be a number (0–60 seconds)"
+            wait_ms=$(awk -v t="$expect_timeout" 'BEGIN {if (t>60) exit 1; printf "%d", t*1000}') \
+                || die "--timeout must be between 0 and 60 seconds"
+            regex_rc=0; LC_ALL=C grep -E -- "$expect_pattern" </dev/null >/dev/null 2>&1 || regex_rc=$?
+            [ "$regex_rc" -le 1 ] || die "invalid window title regex: $expect_pattern"
+        elif [ "$timeout_set" -eq 1 ]; then
+            die "click --timeout requires --expect-win or --expect-win-gone"
+        fi
         case "$btn" in 1|2|3) ;; *) die "button must be 1, 2 or 3" ;; esac
         if [ "$fromview" -eq 1 ]; then
             [ -f "$STATE_FILE" ] || die "--view: no previous shot recorded (run shot first)"
             state_load
             _age=$(( $(date +%s) - ${XCTRL_TS:-0} ))
-            if [ -z "$XCTRL_VIEW" ]; then
-                echo "WARN: last shot produced no view image; treating coords as native" >&2
-            elif [ ! -f "$XCTRL_VIEW" ]; then
-                echo "WARN: view image is gone ($XCTRL_VIEW) — coordinates may be stale, re-shoot to be safe" >&2
-            elif [ "$_age" -gt 300 ]; then
-                echo "WARN: last shot is ${_age}s old — re-shoot if the screen changed" >&2
+            if [ -n "$shot_id" ]; then
+                [ "$shot_id" = "${XCTRL_SHOT_ID:-}" ] || die "--shot-id: screenshot was replaced or is unknown; take a fresh shot"
+                [ "$_age" -le 300 ] && [ -s "${XCTRL_VIEW:-$XCTRL_OUT}" ] || die "--shot-id: screenshot is stale or missing"
+                [[ "${XCTRL_IMAGE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ && "${XCTRL_SOURCE_SIZE:-}" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]] \
+                    || die "--shot-id: screenshot geometry unavailable; take a fresh shot"
+                local_size="$XCTRL_IMAGE_SIZE"; source_size="$XCTRL_SOURCE_SIZE"
+                is_uint "$x" && is_uint "$y" || die "--shot-id: expected non-negative image coordinates"
+                read -r x y < <(awk -v x="$x" -v y="$y" -v iw="${local_size%x*}" -v ih="${local_size#*x}" \
+                    -v sw="${source_size%x*}" -v sh="${source_size#*x}" -v ox="$XCTRL_OFF_X" -v oy="$XCTRL_OFF_Y" \
+                    'BEGIN {if (x>=iw || y>=ih) exit 1; printf "%d %d\n", ox+x*sw/iw, oy+y*sh/ih}') \
+                    || die "--shot-id: coordinates are outside the screenshot"
+                current_screen=$(screen_geometry)
+                [ -n "$current_screen" ] && [ "$current_screen" = "${XCTRL_SCREEN_SIZE:-}" ] \
+                    || die "--shot-id: screen geometry changed; take a fresh shot"
+                [ "$x" -ge 0 ] && [ "$y" -ge 0 ] && [ "$x" -lt "${current_screen%x*}" ] && [ "$y" -lt "${current_screen#*x}" ] \
+                    || die "--shot-id: target is outside the screen"
+                if [ -n "${XCTRL_SHOT_WINDOW:-}" ]; then
+                    live_geom=$(xdotool getwindowgeometry --shell "$XCTRL_SHOT_WINDOW" 2>/dev/null) \
+                        && [ -n "$live_geom" ] && [ "$live_geom" = "${XCTRL_WINDOW_GEOM:-}" ] \
+                        || die "--shot-id: target window moved, resized or closed; take a fresh shot"
+                fi
+                echo "shot $shot_id -> screen ($x,$y)"
+            else
+                if [ -z "$XCTRL_VIEW" ]; then
+                    echo "WARN: last shot produced no view image; treating coords as native" >&2
+                elif [ ! -f "$XCTRL_VIEW" ]; then
+                    echo "WARN: view image is gone ($XCTRL_VIEW) — coordinates may be stale, re-shoot to be safe" >&2
+                elif [ "$_age" -gt 300 ]; then
+                    echo "WARN: last shot is ${_age}s old — re-shoot if the screen changed" >&2
+                fi
+                cvx="$x"; cvy="$y"
+                x=$(awk -v v="$cvx" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_X" 'BEGIN { printf "%d", o + v*s }')
+                y=$(awk -v v="$cvy" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_Y" 'BEGIN { printf "%d", o + v*s }')
+                echo "view ($cvx,$cvy) @${XCTRL_VIEW_SCALE} -> screen ($x,$y)"
             fi
-            cvx="$x"; cvy="$y"
-            x=$(awk -v v="$cvx" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_X" 'BEGIN { printf "%d", o + v*s }')
-            y=$(awk -v v="$cvy" -v s="$XCTRL_VIEW_SCALE" -v o="$XCTRL_OFF_Y" 'BEGIN { printf "%d", o + v*s }')
-            echo "view ($cvx,$cvy) @${XCTRL_VIEW_SCALE} -> screen ($x,$y)"
         fi
         if [ "$dryrun" -eq 1 ]; then
             echo "dry-run: would click ($x,$y) button $btn — nothing moved, nothing clicked"
             exit 0
         fi
         require_x11
+        warp "$x" "$y" || die "mousemove failed at ($x,$y)"
+        before_windows=""
+        if [ -n "$expect_mode" ]; then
+            before_windows=$(visible_windows "$expect_pattern") || die "cannot query initial window state; no click sent"
+            if [ "$expect_mode" = gone ] && [ -z "$before_windows" ]; then
+                die "no visible window matches '$expect_pattern' before click; no click sent"
+            fi
+        fi
         if [ "$verify" -eq 1 ]; then
             # Only capture a small region around the click point: full-screen
             # 4K captures twice would make --verify take >15s.
@@ -854,13 +949,23 @@ except Exception:
             if [ -n "$sh" ] && [ $(( ry + rh )) -gt "$sh" ]; then ry=$(( sh - rh )); fi
             [ "$rx" -lt 0 ] && rx=0
             [ "$ry" -lt 0 ] && ry=0
+            # Baseline after hover, before the click. Pixel diffs remain advisory.
+            sleep 0.15
             bf=$(mktemp /tmp/xctrl_vfy_b_XXXXXX.png)
             grab_region "$bf" "$rw" "$rh" "$rx" "$ry" \
                 || { rm -f "$bf"; die "verify: before-capture failed"; }
         fi
-        warp "$x" "$y" || die "mousemove failed at ($x,$y)"
-        xdotool click --delay 60 "$btn" || die "click failed at ($x,$y)"
-        if [ "$verify" -eq 1 ]; then
+        # Recheck after the hover/baseline, immediately before injecting the click.
+        if [ -n "$shot_id" ] && [ -n "${XCTRL_SHOT_WINDOW:-}" ]; then
+            live_geom=$(xdotool getwindowgeometry --shell "$XCTRL_SHOT_WINDOW" 2>/dev/null) \
+                && [ "$live_geom" = "$XCTRL_WINDOW_GEOM" ] && pointer_hits_window "$XCTRL_SHOT_WINDOW" "$x" "$y" \
+                || { [ "$verify" -eq 0 ] || rm -f "$bf"; die "--shot-id: target window changed or is not under the pointer; no click sent"; }
+        fi
+        xdotool click --delay 60 "$btn" || { [ "$verify" -eq 0 ] || rm -f "$bf"; die "click failed at ($x,$y)"; }
+        if [ -n "$expect_mode" ]; then
+            wait_click_window "$expect_mode" "$expect_pattern" "$before_windows" "$(( $(date +%s%3N) + wait_ms ))" \
+                || die "click was sent, but expected window condition was not observed for '$expect_pattern'; inspect before retrying"
+        elif [ "$verify" -eq 1 ]; then
             pause 0.5
             af=$(mktemp /tmp/xctrl_vfy_a_XXXXXX.png)
             grab_region "$af" "$rw" "$rh" "$rx" "$ry" \
@@ -1675,7 +1780,26 @@ except Exception:
         fi
 
         if [ -z "$since" ]; then
-            state_write "$out" "$scale" "$off_x" "$off_y" "$dual" "${dscale:-$scale}"
+            shot_id="${START_MS}-$$-${RANDOM}"
+            shot_screen=$(screen_geometry)
+            shot_source="$shot_screen"; shot_geom=""; shot_window=""
+            if [ -n "$win_id" ]; then
+                shot_window="$wid"; shot_geom="$wgeo"; shot_source="${gwd}x${ght}"
+                # Use the capture-time origin and invalidate a window that moved during the grab.
+                if [ -z "$wgeo" ] || [ "$wgeo" != "$winpos" ] || ! is_uint "$gx" || ! is_uint "$gy"; then shot_source=""; fi
+            elif [ -n "$crop" ]; then
+                shot_source="${crop%%[+-]*}"
+                # ImageMagick may clip or reinterpret a crop at screen edges.
+                if ! [[ "$crop" =~ ^([0-9]+)x([0-9]+)\+([0-9]+)\+([0-9]+)$ ]] \
+                    || ! awk -v w="${shot_source%x*}" -v h="${shot_source#*x}" -v x="$off_x" -v y="$off_y" \
+                        -v sw="${shot_screen%x*}" -v sh="${shot_screen#*x}" 'BEGIN {exit !(x+w<=sw && y+h<=sh)}'; then shot_source=""; fi
+            fi
+            if state_write "$out" "$scale" "$off_x" "$off_y" "$dual" "${dscale:-$scale}" \
+                "$shot_id" "${dfinal:-$final}" "$shot_source" "$shot_screen" "$shot_window" "$shot_geom"; then
+                [ -z "$shot_source" ] || echo "shot-id: $shot_id"
+            else
+                echo "WARN: could not save screenshot state" >&2
+            fi
         else
             echo "note: --since shot does not update --view state (delta coords need the delta offset above)"
         fi

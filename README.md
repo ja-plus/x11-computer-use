@@ -4,7 +4,9 @@
 
 An X11 desktop control skill that follows the [Agent Skills specification](https://agentskills.io). It uses `xdotool` for mouse and keyboard input, ImageMagick or ffmpeg for screenshots, and optionally AT-SPI to inspect the accessibility tree. It works with Claude Code, Codex, Cursor, OpenCode, and other agents that support `SKILL.md`.
 
-> **Platform: X11 only.** In a Wayland session, the skill can capture and control only XWayland applications. Native Wayland windows cannot be captured or controlled.
+For web content, the skill prefers optional host browser tools: locate an element, act on it, then verify the page state. Use screenshots for visual-only content. Switch to X11 for native dialogs or when browser tools remain unreliable after rechecking the page. See the [browser workflow](references/browser.md).
+
+> **Desktop path: X11 only.** In a Wayland session, the X11 tools can capture and control only XWayland applications.
 >
 > **Mouse actions use your real pointer.** `move`, `click`, `dclick`, `rclick`, and `drag` move the system pointer, so you cannot use it normally while those actions are running. There is no separate background pointer. Keyboard input goes to the focused window.
 
@@ -125,6 +127,17 @@ On a 4K screen, the native PNG uses roughly three to four times as many image to
 
 For manual conversion, use `coord <x> <y> <scale> [off_x off_y]`. `coord --view` automatically adds the saved offset from `--crop` or `--win` and returns screen coordinates.
 
+For clicks based on a screenshot, bind the click to the `shot-id` returned by `shot`. Take coordinates from the image shown after `open:` (or the main image when using `--no-view`):
+
+```bash
+./scripts/xctrl.sh shot /tmp/settings.png --win 12345
+./scripts/xctrl.sh click --shot-id "$SHOT_ID" 240 160 --expect-win '^Settings$' --timeout 2
+```
+
+Replace `SHOT_ID` with the ID returned by the preceding command. A new screenshot replaces the coordinate state and invalidates the previous ID. Bound clicks check image coordinates, screen dimensions, and whether the `--win` target has moved, resized, or become obscured. Full-screen and cropped shots are not bound to a window. `--dry-run` checks coordinates and geometry without moving the pointer or checking for occlusion.
+
+`--expect-win` waits for a new visible window, and `--expect-win-gone` waits for an existing matching window to disappear. Both match titles using a regular expression and return as soon as the condition is met, with a default timeout of 3 seconds. A timeout means **the click was sent, but the outcome is unconfirmed**; do not retry blindly. `--verify` only checks nearby pixel changes against a baseline taken after pointer movement and before the click. It does not prove the intended operation succeeded.
+
 If a target is ambiguous, draw a red crosshair before clicking:
 
 ```bash
@@ -189,6 +202,8 @@ x11-computer-use/
 ```
 
 The 47 checks cover prerequisites, screenshots, resizing, grids, previews and state, `click/coord --view`, pointer preservation during `--dry-run`, preview reuse for small captures, `act` coordinates and observation steps, `--since` and its size-mismatch fallback and state isolation, `waitfor` timeouts, clipboard access, read-only commands under the action lock, and `ui` fallback and filtering. The test does not move the pointer, click, or press keys. It temporarily reads and writes the clipboard and restores it afterward. State and journal files are kept in a temporary directory.
+
+Run `python3 scripts/test_click.py` to test screenshot-bound clicks, occlusion, window waits, and pixel verification using mock X11 tools without touching the real desktop.
 
 ## Safety guidelines
 
